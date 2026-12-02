@@ -55,15 +55,25 @@ function fresh() {
 /* 壊れた／書き換えられたデータで画面が落ちないように整える */
 function sanitize(d) {
   const okColor = c => typeof c === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(c);
+  const okId = v => typeof v === 'string' && /^[\w-]{1,40}$/.test(v); // HTMLに埋め込むIDは英数字のみ許可
   const s = Object.assign(fresh(), d);
-  s.subjects = d.subjects.filter(x => x && typeof x.id === 'string' && typeof x.name === 'string')
+  s.subjects = d.subjects.filter(x => x && okId(x.id) && typeof x.name === 'string')
     .map(x => ({ ...x, name: x.name.slice(0, 40), color: okColor(x.color) ? x.color : '#64748B' }));
   if (!s.subjects.some(x => x.id === BREAK_ID)) s.subjects.unshift(fresh().subjects[0]);
-  s.entries = d.entries.filter(e => e && typeof e.id === 'string' && Number.isFinite(e.start) && (e.end == null || (Number.isFinite(e.end) && e.end > e.start)));
+  s.entries = d.entries.filter(e => e && okId(e.id) && okId(e.subjectId) && Number.isFinite(e.start) && (e.end == null || (Number.isFinite(e.end) && e.end > e.start)))
+    .map(e => {
+      const x = { ...e };
+      if (x.end != null || !Number.isFinite(x.plannedEnd)) delete x.plannedEnd;
+      if (x.mins != null) x.mins = [5, 10, 15].includes(+x.mins) ? +x.mins : undefined;
+      return x;
+    });
   const run = s.entries.filter(e => e.end == null);
-  run.slice(0, -1).forEach(e => { e.end = Math.min(Date.now(), e.start + MIN); }); // 記録中は1つだけ
+  run.slice(0, -1).forEach(e => { e.end = Math.min(Date.now(), e.start + MIN); delete e.plannedEnd; }); // 記録中は1つだけ
   if (typeof s.prompt !== 'string') s.prompt = DEFAULT_PROMPT;
-  if (!s.video || typeof s.video !== 'object') s.video = fresh().video;
+  const v = s.video && typeof s.video === 'object' ? s.video : {};
+  s.video = {};
+  for (const m of [5, 10, 15]) s.video[m] = Number.isInteger(v[m]) && v[m] >= -1 && v[m] < VIDEOS[m].length ? v[m] : 0;
+  if (!okId(s.lastSubject)) s.lastSubject = null;
   return s;
 }
 function load() {
@@ -235,7 +245,7 @@ function stripHTML(ds) {
   const { segs } = daySegments(ds), W = 24 * HOUR, isT = ds === today();
   const bars = segs.map(s => `<i style="left:${(s.a - ds) / W * 100}%;width:${(s.b - s.a) / W * 100}%;--c:${subj(s.e.subjectId).color}"></i>`).join('');
   const nowM = isT ? `<b style="left:calc(${(Date.now() - ds) / W * 100}% - 1px)"></b>` : '';
-  return `<button class="strip" data-act="tab" data-v="line"><div class="bar">${bars}${nowM}</div><div class="ticks"><span>0</span><span>6</span><span>12</span><span>18</span><span>24</span></div></button>`;
+  return `<button class="strip" data-act="tab" data-v="line" data-today="1"><div class="bar">${bars}${nowM}</div><div class="ticks"><span>0</span><span>6</span><span>12</span><span>18</span><span>24</span></div></button>`;
 }
 
 function totalsHTML(ds) {
@@ -350,7 +360,7 @@ function renderSet() {
     <p class="note">・ホーム画面に追加すると、アプリのように全画面で使えます（iPhone：共有 → ホーム画面に追加 ／ Android：メニュー → ホーム画面に追加）。<br>
     ・記録は「開始時刻」で保存されるので、アプリを閉じても画面を消しても計測は続きます。<br>
     ・押し忘れたときは、タイムラインの空白をタップして後から記録できます。<br>
-    ・朝、タイムラインで昨日を開いて「この日をAI用にコピー」→ AI に貼り付け。</p>
+    ・朝、タイムラインで昨日を開いて「AI用にコピー」→ AI に貼り付け。</p>
     <h2>危険な操作</h2>
     <button class="btn ghost danger-t" data-act="wipe" style="width:100%">すべての記録を消去</button>
     <p class="note" style="text-align:center;margin-top:16px">DayLog</p>
@@ -458,7 +468,7 @@ function copySheet(ds) {
       <button class="${ds === today() ? 'on' : ''}" data-act="copyDay" data-day="${today()}">今日</button>
       ${isPreset ? '' : `<button class="on">${dateLabel(ds)}</button>`}
     </div>
-    <textarea class="copybox" id="cText" readonly>${esc(buildCopy(ds))}</textarea>
+    <pre class="copybox" id="cText">${esc(buildCopy(ds))}</pre>
     <div class="row2" style="margin-top:12px"><button class="btn go" data-act="doCopy">コピーする</button></div>
     <p class="note">依頼文は「設定 → AIへの依頼文」で変更できます。</p>`);
 }
@@ -474,10 +484,10 @@ function videoSheet() {
 
 /* ---------- events ---------- */
 const ACT = {
-  tab: el => { view = el.dataset.v; if (view === 'line') { lineScrolled = false; } closeSheet(); window.scrollTo(0, 0); render(); },
+  tab: el => { view = el.dataset.v; if (view === 'line') { lineScrolled = false; if (el.dataset.today) viewDay = today(); } closeSheet(); window.scrollTo(0, 0); render(); },
   toggle: el => toggleSubject(el.dataset.id),
   stop: () => { settle(); const r = running(); stopRunning(); vibrate(); save(); render(); if (r) toast('停止しました'); },
-  break: el => startBreak(+el.dataset.m),
+  break: el => { unlockAudio(); startBreak(+el.dataset.m); },
   video: el => openVideo(+el.dataset.m),
   videos: () => videoSheet(),
   pickVideo: el => { S.video[el.dataset.m] = +el.dataset.i; save(); videoSheet(); render(); },
@@ -503,7 +513,7 @@ const ACT = {
   goToday: () => { viewDay = today(); lineScrolled = false; render(); },
   copy: el => copySheet(el.dataset.day ? +el.dataset.day : null),
   copyDay: el => copySheet(+el.dataset.day),
-  doCopy: async () => { const ok = await copyText($('#cText').value); toast(ok ? 'コピーしました。AI に貼り付けてください' : 'コピーできませんでした。長押しで選択してください'); if (ok) { vibrate(); closeSheet(); } },
+  doCopy: async () => { const ok = await copyText($('#cText').textContent); toast(ok ? 'コピーしました。AI に貼り付けてください' : 'コピーできませんでした。長押しで選択してください'); if (ok) { vibrate(); closeSheet(); } },
   close: () => closeSheet(),
   resetPrompt: () => { S.prompt = DEFAULT_PROMPT; save(); render(); toast('初期の文に戻しました'); },
   fixLong: el => {
@@ -553,9 +563,18 @@ function toast(msg) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('show');
   clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 2200);
 }
+/* iPhone は「タップの中で」音声を有効化しないと、あとから音が鳴らない。
+ * 休憩ボタンを押したときに1回だけ作って使い回す（毎回作ると上限に達して鳴らなくなる）。 */
+let audioCtx = null;
+function unlockAudio() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  } catch (e) { }
+}
 function chime() {
   try {
-    const C = new (window.AudioContext || window.webkitAudioContext)();
+    unlockAudio(); const C = audioCtx; if (!C) return;
     [880, 1175].forEach((f, i) => {
       const o = C.createOscillator(), g = C.createGain(); o.frequency.value = f; o.connect(g); g.connect(C.destination);
       const t0 = C.currentTime + i * 0.25; g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.2, t0 + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.6);
