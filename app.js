@@ -11,7 +11,7 @@ const SYS = [
   { id: BREAK_ID, name: '休憩', color: '#94A3B8', system: true },
   { id: SLEEP_ID, name: '睡眠', color: '#6366F1', system: true },
 ];
-const GOALS = [0, 15, 30, 45, 60, 90, 120, 150, 180, 240, 300, 360];
+const GOALS = [0, 15, 30, 45, ...Array.from({ length: 19 }, (_, i) => 60 + i * 30)]; // なし・15〜45分・1時間〜10時間（30分きざみ）
 const AIS = [
   { name: 'ChatGPT', url: 'https://chatgpt.com/' },
   { name: 'Claude', url: 'https://claude.ai/new' },

@@ -1,5 +1,5 @@
 // オフラインでも開けるようにする。オンライン時は常に最新を取りに行く（network-first）。
-const CACHE = 'daylog-v6';
+const CACHE = 'daylog-v7';
 const TIMEOUT = 3000; // 電波が弱いときは3秒でキャッシュに切り替える
 const ASSETS = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon.svg', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
