@@ -17,6 +17,8 @@ const AIS = [
   { name: 'Claude', url: 'https://claude.ai/new' },
   { name: 'Gemini', url: 'https://gemini.google.com/app' },
 ];
+const SYNC_KEY = 'daylog.sync', GIST_FILE = 'daylog.json'; // 同期設定（トークン）はバックアップに入れないよう別キーに保存
+const POMO_OPTS = { work: [15, 20, 25, 30, 45, 50, 60], short: [3, 5, 10], long: [10, 15, 20, 30], every: [2, 3, 4, 5, 6] };
 const VIDEOS = {
   5: [
     { id: '40tPuU6jrgQ', t: '波の音とリラックス音楽', ch: 'Tick Tock Countdown Timer' },
@@ -73,6 +75,7 @@ function fresh() {
   return {
     v: 2, subjects: SYS.map(x => ({ ...x })), entries: [], prompt: DEFAULT_PROMPT, promptWeek: DEFAULT_PROMPT_WEEK,
     video: { 5: 0, 10: 0, 15: 0 }, lastSubject: null, lastBackup: null, backupSnooze: 0,
+    pomo: { on: false, work: 25, short: 5, long: 15, every: 4 },
   };
 }
 /* 壊れた／書き換えられたデータで画面が落ちないように整える */
@@ -91,7 +94,10 @@ function sanitize(d) {
     .map(e => {
       const x = { ...e };
       if (x.end != null || !Number.isFinite(x.plannedEnd)) delete x.plannedEnd;
-      if (x.mins != null) x.mins = [5, 10, 15].includes(+x.mins) ? +x.mins : undefined;
+      if (x.mins != null) x.mins = Number.isInteger(+x.mins) && +x.mins > 0 && +x.mins <= 60 ? +x.mins : undefined;
+      if (x.end != null || !Number.isFinite(x.pomoEnd)) delete x.pomoEnd;
+      if (!okId(x.pomoResume)) delete x.pomoResume;
+      if (!(Number.isInteger(x.pomoN) && x.pomoN > 0)) delete x.pomoN;
       if (typeof x.note === 'string' && x.note.trim()) x.note = x.note.trim().slice(0, 200); else delete x.note;
       return x;
     });
@@ -105,6 +111,10 @@ function sanitize(d) {
   if (!okId(s.lastSubject) || isSys(s.lastSubject)) s.lastSubject = null;
   if (!Number.isFinite(s.lastBackup)) s.lastBackup = null;
   if (!Number.isFinite(s.backupSnooze)) s.backupSnooze = 0;
+  const p = s.pomo && typeof s.pomo === 'object' ? s.pomo : {};
+  const pick = (k, d) => POMO_OPTS[k].includes(+p[k]) ? +p[k] : d;
+  s.pomo = { on: p.on === true, work: pick('work', 25), short: pick('short', 5), long: pick('long', 15), every: pick('every', 4) };
+  delete s.savedAt;
   return s;
 }
 function load() {
@@ -118,6 +128,7 @@ let S = load();
 function save() {
   try { localStorage.setItem(KEY, JSON.stringify(S)); }
   catch (e) { toast('保存できませんでした（ブラウザの容量／プライベートモードを確認）'); }
+  scheduleSync();
 }
 // ブラウザが容量不足のときに記録を勝手に消さないよう、永続保存をお願いしておく
 try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { }
@@ -131,13 +142,49 @@ const subj = id => S.subjects.find(s => s.id === id) || { id, name: '（削除�
 const userSubjects = () => S.subjects.filter(s => !s.system && !s.deleted);
 const running = () => S.entries.find(e => e.end == null);
 
-/* 休憩が予定時刻を過ぎていたら、その時刻で終了扱いにする */
+/* 休憩が予定時刻を過ぎていたら、その時刻で終了扱いにする。
+ * ポモドーロ中は「集中が終わったら休憩へ」「休憩が終わったら作業へ」を自動で切り替える。 */
+let pomoEvent = null;
+const subjAlive = id => S.subjects.some(s => s.id === id && !s.deleted);
 function settle() {
-  const r = running();
-  if (r && r.plannedEnd && Date.now() >= r.plannedEnd) {
-    r.end = r.plannedEnd; delete r.plannedEnd; save(); return true;
+  pomoEvent = null;
+  let changed = false;
+  for (let guard = 0; guard < 4; guard++) {
+    const r = running(); if (!r) break;
+    const now = Date.now();
+    if (r.plannedEnd && now >= r.plannedEnd) {
+      const t = r.plannedEnd; r.end = t; delete r.plannedEnd; changed = true;
+      // 作業への自動復帰は、アプリを見ているときだけ（離れている間に勝手に記録を作らない）
+      if (r.pomoResume && S.pomo.on && !document.hidden && now - t < 90000 && subjAlive(r.pomoResume)) {
+        S.entries.push({ id: uid(), subjectId: r.pomoResume, start: t, end: null, pomoEnd: t + S.pomo.work * MIN, pomoN: (r.pomoN || 0) + 1 });
+        pomoEvent = 'work';
+      } else pomoEvent = 'breakEnd';
+      continue;
+    }
+    if (r.pomoEnd && now >= r.pomoEnd) {
+      const t = r.pomoEnd; r.end = t; delete r.pomoEnd; changed = true;
+      const n = r.pomoN || 1, long = n % S.pomo.every === 0, len = long ? S.pomo.long : S.pomo.short;
+      S.entries.push({ id: uid(), subjectId: BREAK_ID, start: t, end: null, plannedEnd: t + len * MIN, mins: len, pomoResume: r.subjectId, pomoN: n });
+      pomoEvent = long ? 'long' : 'short';
+      continue;
+    }
+    break;
   }
-  return false;
+  if (changed) save();
+  return changed;
+}
+/* 連続記録日数（休憩・睡眠以外を1分以上記録した日が何日続いているか） */
+function streak() {
+  const days = new Set();
+  for (const e of S.entries) {
+    if (isSys(e.subjectId)) continue;
+    const end = e.end ?? Date.now(); if (end - e.start < MIN) continue;
+    for (let d = dayStart(e.start); d < end; d = addDays(d, 1)) days.add(d);
+  }
+  let d = today(), n = 0;
+  if (!days.has(d)) d = addDays(d, -1);
+  while (days.has(d)) { n++; d = addDays(d, -1); }
+  return { n, todayDone: days.has(today()) };
 }
 function stopRunning(t = Date.now()) {
   const r = running(); if (!r) return null;
@@ -160,7 +207,9 @@ function toggleSubject(id) {
     else toast(`${subj(id).name} を停止`);
   } else {
     const prev = stopRunning(now);
-    S.entries.push({ id: uid(), subjectId: id, start: now, end: null });
+    const e = { id: uid(), subjectId: id, start: now, end: null };
+    if (!isSys(id) && S.pomo.on) { e.pomoEnd = now + S.pomo.work * MIN; e.pomoN = 1; unlockAudio(); }
+    S.entries.push(e);
     if (!isSys(id)) S.lastSubject = id;
     const msg = id === SLEEP_ID ? 'おやすみなさい 🌙' : `${subj(id).name} を開始`;
     if (canMemo(prev)) offerMemo(prev, `${msg}（${subj(prev.subjectId).name} にメモ？）`); else toast(msg);
@@ -289,12 +338,24 @@ function nowCardHTML() {
   const r = running(), now = Date.now();
   if (r && r.plannedEnd) {
     const total = r.plannedEnd - r.start, left = r.plannedEnd - now;
+    const pomo = r.pomoResume && S.pomo.on && subjAlive(r.pomoResume);
     return `<div class="now live" style="--c:${subj(BREAK_ID).color}">
-      <div class="lbl"><span class="dot"></span>休憩中（${r.mins || Math.round(total / MIN)}分）</div>
+      <div class="lbl"><span class="dot"></span>${pomo ? `🍅 ${r.pomoN || 1}回目のあとの休憩` : '休憩中'}（${r.mins || Math.round(total / MIN)}分）</div>
       <div class="big" id="tick">${mmss(left)}</div>
-      <div class="meta">${hm(r.start)} から ・ ${hm(r.plannedEnd)} に自動で終了</div>
+      <div class="meta">${hm(r.start)} から ・ ${hm(r.plannedEnd)} に${pomo ? `「${esc(subj(r.pomoResume).name)}」を自動で再開` : '自動で終了'}</div>
       <div class="prog"><i id="tickbar" style="width:${Math.min(100, (now - r.start) / total * 100)}%"></i></div>
-      <div class="row"><button class="btn" data-act="video" data-m="${r.mins || 5}">▶ 動画を開く</button><button class="btn stop" data-act="stop">休憩を終える</button></div>
+      <div class="row">${VIDEOS[r.mins] ? `<button class="btn" data-act="video" data-m="${r.mins}">▶ 動画を開く</button>` : ''}<button class="btn ${pomo ? 'go' : 'stop'}" data-act="stop">${pomo ? '作業に戻る' : '休憩を終える'}</button></div>
+    </div>`;
+  }
+  if (r && r.pomoEnd) {
+    const s = subj(r.subjectId), total = r.pomoEnd - r.start;
+    return `<div class="now live" style="--c:${s.color}">
+      <div class="lbl"><span class="dot"></span>🍅 ポモドーロ ${r.pomoN || 1}回目・集中</div>
+      <div class="name">${esc(s.name)}</div>
+      <div class="big" id="tick">${mmss(r.pomoEnd - now)}</div>
+      <div class="meta">${hm(r.start)} から ・ ${hm(r.pomoEnd)} に休憩へ${r.note ? ` ・ ${esc(r.note)}` : ''}</div>
+      <div class="prog"><i id="tickbar" style="width:${Math.min(100, (now - r.start) / total * 100)}%"></i></div>
+      <div class="row"><button class="btn" data-act="edit" data-id="${r.id}">📝 メモ</button><button class="btn stop" data-act="stop">■ 停止</button></div>
     </div>`;
   }
   if (r && r.subjectId === SLEEP_ID) {
@@ -359,16 +420,21 @@ function renderHome() {
   const byId = Object.fromEntries(tot.list);
   const subs = userSubjects();
   const bk = backupDue();
+  const st = streak();
   $('#v-home').innerHTML = `
     <header class="top">
-      <div><div class="date">${dateLabel(t)}</div><h1>今日</h1></div>
+      <div><div class="date">${dateLabel(t)}${st.n ? ` <span class="streak ${st.todayDone ? '' : 'pending'}" title="${st.todayDone ? '連続記録' : '今日も記録すると連続がつながります'}">🔥 ${st.n}日連続</span>` : ''}</div><h1>今日</h1></div>
       <button class="pill" data-act="copy"><svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>AI用にコピー</button>
     </header>
     ${bk ? `<div class="banner"><div>💾 ${bk.never ? 'まだ一度もバックアップしていません。' : `最後のバックアップから${bk.days}日たちました。`}スマホの故障や機種変更に備えて書き出しておきましょう。</div>
       <div class="row2"><button class="btn go" data-act="export">書き出す</button><button class="btn ghost" data-act="snoozeBackup">あとで</button></div></div>` : ''}
+    ${syncConflict ? `<div class="banner"><div>☁ ほかの端末で、クラウドの記録が更新されています。</div>
+      <div class="row2"><button class="btn go" data-act="syncPull">読み込む</button><button class="btn ghost" data-act="syncForce">この端末で上書き</button></div></div>` : ''}
     ${nowCardHTML()}
     ${stripHTML(t)}
     <h2>科目 <small>タップで開始 / もう一度で停止</small></h2>
+    <button class="pomo-toggle ${S.pomo.on ? 'on' : ''}" data-act="pomoToggle" aria-pressed="${S.pomo.on}">
+      <span>🍅 ポモドーロ <b>${S.pomo.on ? 'ON' : 'OFF'}</b></span><small>${S.pomo.work}分集中 → ${S.pomo.short}分休憩</small></button>
     <div class="grid">
       ${subs.map(s => {
         const on = !!(r && r.subjectId === s.id), ms = byId[s.id] || 0, g = (s.goal || 0) * MIN;
@@ -473,12 +539,19 @@ function renderSet() {
   const sysRow = id => `<button class="it" data-act="editSubject" data-id="${id}"><span class="dot" style="--c:${subj(id).color}"></span><span class="grow">${esc(subj(id).name)} <small style="color:var(--sub);font-weight:500">（色のみ変更可）</small></span><span class="chev">›</span></button>`;
   $('#v-set').innerHTML = `
     <header class="top"><div><h1>設定</h1></div></header>
-    <h2>科目 <small>タップで名前・色・目標時間を変更</small></h2>
+    <h2>科目 <small>タップで変更・↑↓で並べ替え</small></h2>
     <div class="list">
-      ${subs.map(s => `<button class="it" data-act="editSubject" data-id="${s.id}"><span class="dot" style="--c:${s.color}"></span><span class="grow">${esc(s.name)}${s.goal ? ` <small style="color:var(--sub);font-weight:500">目標 ${dur(s.goal * MIN)}/日</small>` : ''}</span><span class="chev">›</span></button>`).join('')}
+      ${subs.map((s, i) => `<div class="it has-mv"><button class="itmain" data-act="editSubject" data-id="${s.id}"><span class="dot" style="--c:${s.color}"></span><span class="grow">${esc(s.name)}${s.goal ? ` <small style="color:var(--sub);font-weight:500">目標 ${dur(s.goal * MIN)}/日</small>` : ''}</span></button>
+        <button class="mv" data-act="move" data-id="${s.id}" data-d="-1" ${i === 0 ? 'disabled' : ''} aria-label="上へ">↑</button><button class="mv" data-act="move" data-id="${s.id}" data-d="1" ${i === subs.length - 1 ? 'disabled' : ''} aria-label="下へ">↓</button></div>`).join('')}
       ${sysRow(BREAK_ID)}${sysRow(SLEEP_ID)}
       <button class="it add" data-act="addSubject">＋ 科目を追加</button>
     </div>
+    <h2>ポモドーロ <small>タイマー画面の🍅でON/OFF</small></h2>
+    <div class="list pomo-set">
+      ${[['work', '集中'], ['short', '休憩'], ['long', '長い休憩'], ['every', '長い休憩の間隔']].map(([k, l]) => `<label class="it"><span class="grow">${l}</span><select class="sel" data-pomo="${k}">${POMO_OPTS[k].map(v => `<option value="${v}" ${S.pomo[k] === v ? 'selected' : ''}>${k === 'every' ? `${v}回ごと` : `${v}分`}</option>`).join('')}</select></label>`).join('')}
+    </div>
+    <p class="note">ONにして科目を押すと、集中の時間が終わったら自動で休憩に切り替わります。休憩が終わると、アプリを開いていれば自動で作業に戻ります（閉じていたら勝手には再開しません）。</p>
+    ${syncSectionHTML()}
     <h2>AIへの依頼文（1日） <small>コピー時に先頭に付きます</small></h2>
     <textarea class="prompt" id="prompt">${esc(S.prompt)}</textarea>
     <h2>AIへの依頼文（1週間）</h2>
@@ -505,6 +578,97 @@ function renderSet() {
   `;
   $('#prompt').addEventListener('input', e => { S.prompt = e.target.value; save(); });
   $('#promptW').addEventListener('input', e => { S.promptWeek = e.target.value; save(); });
+  document.querySelectorAll('[data-pomo]').forEach(el => el.addEventListener('change', () => { S.pomo[el.dataset.pomo] = +el.value; save(); toast('保存しました'); }));
+  const sa = $('#syncAuto'); if (sa) sa.addEventListener('change', () => { setSync({ ...syncCfg(), auto: sa.checked }); toast(sa.checked ? '自動で同期します' : '自動同期をオフにしました'); });
+}
+
+/* ---------- 同期（GitHub の非公開 Gist） ---------- */
+let syncConflict = false, syncBusy = false, syncT = null, syncErrMsg = '';
+function syncCfg() { try { return JSON.parse(localStorage.getItem(SYNC_KEY)) || {}; } catch (e) { return {}; } }
+function setSync(c) { localStorage.setItem(SYNC_KEY, JSON.stringify(c)); }
+async function gh(path, opt = {}) {
+  const c = syncCfg();
+  const r = await fetch('https://api.github.com' + path, {
+    ...opt, cache: 'no-store',
+    headers: { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + c.token, ...(opt.body ? { 'Content-Type': 'application/json' } : {}) },
+  });
+  if (!r.ok) { const e = new Error('HTTP ' + r.status); e.status = r.status; throw e; }
+  return r.json();
+}
+const payload = () => JSON.stringify({ ...S, savedAt: Date.now() });
+async function readGist(g) {
+  const f = g.files && g.files[GIST_FILE]; if (!f) throw new Error('nofile');
+  const text = f.truncated ? await (await fetch(f.raw_url, { cache: 'no-store' })).text() : f.content;
+  const d = JSON.parse(text);
+  if (!Array.isArray(d.subjects) || !Array.isArray(d.entries)) throw new Error('bad');
+  return d;
+}
+function syncFail(e) {
+  syncErrMsg = e && e.status === 401 ? 'トークンが無効か期限切れです。接続し直してください。' : e && e.status === 404 ? 'クラウドのデータが見つかりません。接続し直してください。' : navigator.onLine === false ? 'オフラインのため同期できませんでした。' : '同期に失敗しました。しばらくしてから試してください。';
+  if (view === 'set') render();
+}
+function scheduleSync() {
+  const c = syncCfg(); if (!c.gistId || !c.auto) return;
+  clearTimeout(syncT); syncT = setTimeout(() => { syncT = null; syncPush().catch(syncFail); }, 15000);
+}
+async function syncPush(force) {
+  const c = syncCfg(); if (!c.gistId || syncBusy) return;
+  if (!force && !S.entries.length) return; // 空のデータでクラウドを上書きしない（全消去の事故防止）
+  syncBusy = true;
+  try {
+    if (!force) {
+      const g = await gh('/gists/' + c.gistId);
+      if (c.syncedAt && Date.parse(g.updated_at) > c.syncedAt + 2000) { syncConflict = true; render(); return 'conflict'; }
+    }
+    const r = await gh('/gists/' + c.gistId, { method: 'PATCH', body: JSON.stringify({ files: { [GIST_FILE]: { content: payload() } } }) });
+    setSync({ ...syncCfg(), syncedAt: Date.parse(r.updated_at), lastPush: Date.now() });
+    syncConflict = false; syncErrMsg = '';
+    if (view === 'set') render();
+    return 'ok';
+  } finally { syncBusy = false; }
+}
+async function syncPull() {
+  const c = syncCfg(); if (!c.gistId) return;
+  const g = await gh('/gists/' + c.gistId);
+  const d = await readGist(g);
+  undoable('クラウドの記録を読み込みました', () => { S = sanitize(d); localStorage.setItem(KEY, JSON.stringify(S)); });
+  setSync({ ...syncCfg(), syncedAt: Date.parse(g.updated_at), lastPull: Date.now() });
+  syncConflict = false; syncErrMsg = '';
+  render();
+}
+async function syncCheck() {
+  const c = syncCfg(); if (!c.gistId || syncBusy || navigator.onLine === false) return;
+  try {
+    const g = await gh('/gists/' + c.gistId);
+    const newer = c.syncedAt && Date.parse(g.updated_at) > c.syncedAt + 2000;
+    if (newer !== syncConflict) { syncConflict = newer; if (!sheetOpen()) render(); }
+  } catch (e) { syncFail(e); }
+}
+function syncSectionHTML() {
+  const c = syncCfg();
+  if (!c.gistId) return `
+    <h2>PC・ほかの端末と同期 <small>任意</small></h2>
+    <p class="note">記録を GitHub の<b>非公開</b>の保管場所（Gist）に保存して、PCやほかのスマホと共有します。<br>
+    ① 下のボタンで GitHub を開く（「gist」にチェックが入った状態で開きます）<br>
+    ② 「Expiration（期限）」を <b>No expiration</b> か長めにして、いちばん下の「Generate token」<br>
+    ③ 表示された <b>ghp_</b> で始まる文字をコピーして、下に貼り付けて「接続」<br>
+    ほかの端末でも、同じURLを開いて同じトークンで接続すると同じ記録になります。</p>
+    <a class="btn" href="https://github.com/settings/tokens/new?scopes=gist&description=DayLog" target="_blank" rel="noopener">① GitHub でトークンを作る</a>
+    <label class="field" style="margin-top:12px"><span>トークン</span><input class="input" id="ghToken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ghp_..."></label>
+    <div class="err" id="syncErr">${esc(syncErrMsg)}</div>
+    <button class="btn go" data-act="syncConnect" style="width:100%">接続</button>`;
+  const t = v => v ? `${md(dayStart(v))} ${hm(v)}` : '—';
+  return `
+    <h2>PC・ほかの端末と同期 <small>接続中</small></h2>
+    <div class="list">
+      <div class="it"><span class="grow">最後に保存</span><span class="chev">${t(c.lastPush)}</span></div>
+      <div class="it"><span class="grow">最後に読み込み</span><span class="chev">${t(c.lastPull)}</span></div>
+      <label class="it"><span class="grow">変更したら自動で保存</span><input type="checkbox" id="syncAuto" ${c.auto ? 'checked' : ''}></label>
+    </div>
+    ${syncErrMsg ? `<div class="err" style="margin-top:8px">${esc(syncErrMsg)}</div>` : ''}
+    <div class="row2" style="margin-top:10px"><button class="btn" data-act="syncNow">今すぐ保存</button><button class="btn" data-act="syncPull">クラウドから読み込む</button></div>
+    <button class="linkbtn" data-act="syncOff">接続を解除</button>
+    <p class="note">トークンはこの端末の中だけに保存され、バックアップファイルには入りません。別の端末で更新されたときは、上書きせずにお知らせします。</p>`;
 }
 
 /* ---------- sheets ---------- */
@@ -654,7 +818,14 @@ const ACT = {
   mode: el => { lineMode = el.dataset.m; lineScrolled = false; window.scrollTo(0, 0); render(); },
   toggle: el => toggleSubject(el.dataset.id),
   stop: () => {
-    settle(); const f = stopRunning(); vibrate(); save(); render();
+    settle(); const f = stopRunning(); vibrate();
+    // ポモドーロの休憩を早めに切り上げたら、そのまま作業に戻る
+    if (f && f.subjectId === BREAK_ID && f.pomoResume && S.pomo.on && subjAlive(f.pomoResume)) {
+      const now = Date.now();
+      S.entries.push({ id: uid(), subjectId: f.pomoResume, start: now, end: null, pomoEnd: now + S.pomo.work * MIN, pomoN: (f.pomoN || 0) + 1 });
+      unlockAudio(); save(); render(); toast(`🍅 ${subj(f.pomoResume).name} を再開`); return;
+    }
+    save(); render();
     if (!f) return;
     if (f.subjectId === SLEEP_ID) toast(`おはようございます ☀（睡眠 ${dur(f.end - f.start)}）`);
     else if (canMemo(f)) offerMemo(f, `${subj(f.subjectId).name} を停止（${dur(f.end - f.start)}）`);
@@ -741,6 +912,61 @@ const ACT = {
     undoable('すべて消去しました', () => { S = fresh(); save(); });
     render();
   },
+  pomoToggle: () => {
+    S.pomo.on = !S.pomo.on;
+    const r = running(), now = Date.now();
+    if (S.pomo.on) {
+      unlockAudio();
+      if (r && !isSys(r.subjectId)) { r.pomoEnd = now - r.start < S.pomo.work * MIN ? r.start + S.pomo.work * MIN : now + S.pomo.work * MIN; r.pomoN = 1; }
+    } else if (r) { delete r.pomoEnd; delete r.pomoResume; }
+    save(); render(); toast(S.pomo.on ? `🍅 ポモドーロ ON（${S.pomo.work}分集中）` : 'ポモドーロ OFF');
+  },
+  move: el => {
+    const list = userSubjects(), i = list.findIndex(s => s.id === el.dataset.id), j = i + +el.dataset.d;
+    if (i < 0 || j < 0 || j >= list.length) return;
+    const a = S.subjects.indexOf(list[i]), b = S.subjects.indexOf(list[j]);
+    [S.subjects[a], S.subjects[b]] = [S.subjects[b], S.subjects[a]];
+    save(); render();
+  },
+  syncConnect: async () => {
+    const token = ($('#ghToken').value || '').trim();
+    const err = m => { syncErrMsg = m; const e = $('#syncErr'); if (e) e.textContent = m; };
+    if (!/^(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})$/.test(token)) return err('トークンの形が正しくありません（ghp_ で始まる文字をそのまま貼り付けてください）');
+    err('接続中…');
+    try {
+      setSync({ token });
+      const list = await gh('/gists?per_page=100');
+      const found = list.find(g => g.files && g.files[GIST_FILE]);
+      if (found) {
+        setSync({ token, gistId: found.id, auto: true, syncedAt: Date.parse(found.updated_at) });
+        syncErrMsg = '';
+        if (confirm('クラウドに記録が見つかりました。この端末に読み込みますか？\n（「キャンセル」なら、この端末の記録でクラウドを上書きします）')) await syncPull();
+        else if (confirm('この端末の記録でクラウドを上書きします。よろしいですか？')) await syncPush(true);
+        else { setSync({}); return err('接続を取りやめました'); }
+      } else {
+        const g = await gh('/gists', { method: 'POST', body: JSON.stringify({ description: 'DayLog（1日の記録タイマー）のデータ', public: false, files: { [GIST_FILE]: { content: payload() } } }) });
+        setSync({ token, gistId: g.id, auto: true, syncedAt: Date.parse(g.updated_at), lastPush: Date.now() });
+        syncErrMsg = '';
+      }
+      render(); toast('同期をはじめました ☁');
+    } catch (e) {
+      setSync({});
+      err(e && e.status === 401 ? 'トークンが正しくありません' : e && e.status === 403 ? 'このトークンには gist の権限がありません' : '接続できませんでした（通信を確認してください）');
+    }
+  },
+  syncNow: async () => { try { const r = await syncPush(); toast(r === 'conflict' ? 'ほかの端末の更新があります。上のお知らせから選んでください' : '保存しました ☁'); } catch (e) { syncFail(e); toast('保存できませんでした'); } },
+  syncPull: async () => {
+    if (!confirm('クラウドの記録をこの端末に読み込みます。この端末の記録は置き換えられます。よろしいですか？（直後なら元に戻せます）')) return;
+    try { await syncPull(); } catch (e) { syncFail(e); toast('読み込めませんでした'); }
+  },
+  syncForce: async () => {
+    if (!confirm('この端末の記録で、クラウドの記録を上書きします。ほかの端末で増えた記録は消えます。よろしいですか？')) return;
+    try { await syncPush(true); render(); toast('上書きしました ☁'); } catch (e) { syncFail(e); toast('保存できませんでした'); }
+  },
+  syncOff: () => {
+    if (!confirm('同期の接続を解除しますか？（この端末とクラウドの記録はどちらも残ります）')) return;
+    setSync({}); syncConflict = false; syncErrMsg = ''; clearTimeout(syncT); render(); toast('接続を解除しました');
+  },
   snackDo: () => { const f = snackFn; hideSnack(); if (f) f(); },
 };
 document.addEventListener('click', e => {
@@ -793,13 +1019,18 @@ let lastDay = today(), lastMin = -1, pressing = false, pressT;
 document.addEventListener('pointerdown', () => { pressing = true; clearTimeout(pressT); pressT = setTimeout(() => { pressing = false; }, 5000); }, true);
 ['pointerup', 'pointercancel'].forEach(t => document.addEventListener(t, () => { clearTimeout(pressT); pressT = setTimeout(() => { pressing = false; }, 400); }, true));
 setInterval(() => {
-  if (settle()) { render(); toast('休憩終了！'); chime(); vibrate([200, 100, 200]); return; }
+  if (settle()) {
+    const ev = pomoEvent; render();
+    toast(ev === 'short' || ev === 'long' ? `🍅 おつかれさま！${S.pomo[ev]}分休憩` : ev === 'work' ? '🍅 休憩終了。作業を再開しました' : '休憩終了！');
+    chime(); vibrate([200, 100, 200]); return;
+  }
   if (today() !== lastDay) { if (viewDay === lastDay) viewDay = today(); lastDay = today(); render(); return; }
   const r = running(), el = $('#tick');
   if (view === 'home' && el) {
-    if (r && r.plannedEnd) {
-      el.textContent = mmss(r.plannedEnd - Date.now());
-      const bar = $('#tickbar'); if (bar) bar.style.width = Math.min(100, (Date.now() - r.start) / (r.plannedEnd - r.start) * 100) + '%';
+    const end = r && (r.plannedEnd || r.pomoEnd);
+    if (end) {
+      el.textContent = mmss(end - Date.now());
+      const bar = $('#tickbar'); if (bar) bar.style.width = Math.min(100, (Date.now() - r.start) / (end - r.start) * 100) + '%';
     } else if (r) el.textContent = clock(Date.now() - r.start);
     else { const last = S.entries.filter(e => e.end != null).sort((a, b) => b.end - a.end)[0]; if (last && last.end > today() - 12 * HOUR) el.textContent = clock(Date.now() - last.end); }
   }
@@ -809,11 +1040,15 @@ setInterval(() => {
     if (!sheetOpen() && (view === 'home' || (view === 'line' && viewDay === today()))) render(); // 合計・帯・止め忘れ表示を毎分更新
   }
 }, 1000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { settle(); if (!sheetOpen()) render(); } });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { settle(); if (!sheetOpen()) render(); syncCheck(); }
+  else if (syncT) { clearTimeout(syncT); syncT = null; syncPush().catch(() => { }); } // 閉じる前に保存しておく
+});
 window.addEventListener('storage', e => { if (e.key === KEY) { S = load(); render(); } });
 
 settle();
 render();
+syncCheck();
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('sw.js').catch(() => { });
