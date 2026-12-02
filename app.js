@@ -270,7 +270,7 @@ function renderHome() {
     ${stripHTML(t)}
     <h2>科目 <small>タップで開始 / もう一度で停止</small></h2>
     <div class="grid">
-      ${subs.map(s => `<button class="sbj ${r && r.subjectId === s.id ? 'on live' : ''}" style="--c:${s.color}" data-act="toggle" data-id="${s.id}">
+      ${subs.map(s => `<button class="sbj ${r && r.subjectId === s.id ? 'on live' : ''}" style="--c:${s.color}" data-act="toggle" data-id="${s.id}" aria-pressed="${!!(r && r.subjectId === s.id)}">
         <span class="n"><span class="dot"></span>${esc(s.name)}</span>
         <span class="t">${r && r.subjectId === s.id ? '記録中' : '今日 ' + dur(byId[s.id] || 0)}</span></button>`).join('')}
       ${subs.length ? '' : '<div class="empty-hint">まずは「科目を追加」から、数学・英語などを登録しましょう。</div>'}
@@ -441,11 +441,11 @@ function saveEntry(id, base) {
   const old = id ? S.entries.find(e => e.id === id) : null;
   const now = Date.now();
   let a = toT(av);
+  let e;
   if (old && old.end == null) {
     if (a > now) return err('開始は現在より前にしてください');
-    const e = { ...old, subjectId: sub, start: a };
+    e = { ...old, subjectId: sub, start: a };
     if (e.plannedEnd && sub !== BREAK_ID) { delete e.plannedEnd; delete e.mins; }
-    commit(e);
   } else {
     const bv = $('#eB').value; if (!bv) return err('終了時刻を入力してください');
     let b = toT(bv);
@@ -453,8 +453,16 @@ function saveEntry(id, base) {
     if (a >= now) return err('未来の時間は記録できません');
     b = Math.min(b, now);
     if (b - a < MIN) return err('1分以上の記録にしてください');
-    commit({ id: id || uid(), subjectId: sub, start: a, end: b });
+    e = { id: id || uid(), subjectId: sub, start: a, end: b };
   }
+  // 打ち間違い（例：10:00 のつもりで 01:00）で他の記録を消さないよう、重なるときは確認する
+  const eEnd = e.end ?? Infinity;
+  const hit = S.entries.filter(o => o.id !== e.id && o.start < eEnd && (o.end ?? Infinity) > e.start);
+  if (hit.length) {
+    const list = hit.slice(0, 5).map(o => `・${subj(o.subjectId).name} ${hm(o.start)}〜${o.end == null ? '記録中' : hm(o.end)}`).join('\n');
+    if (!confirm(`次の記録と時間が重なります。重なった部分は上書きされます。\n\n${list}${hit.length > 5 ? `\n…ほか${hit.length - 5}件` : ''}\n\nよろしいですか？`)) return;
+  }
+  commit(e);
   closeSheet(); render(); toast('保存しました');
 }
 
@@ -584,7 +592,9 @@ function chime() {
 }
 
 /* ---------- tick ---------- */
-let lastDay = today(), lastMin = -1;
+let lastDay = today(), lastMin = -1, pressing = false, pressT;
+document.addEventListener('pointerdown', () => { pressing = true; clearTimeout(pressT); pressT = setTimeout(() => { pressing = false; }, 5000); }, true);
+['pointerup', 'pointercancel'].forEach(t => document.addEventListener(t, () => { clearTimeout(pressT); pressT = setTimeout(() => { pressing = false; }, 400); }, true));
 setInterval(() => {
   if (settle()) { render(); toast('休憩終了！'); chime(); vibrate([200, 100, 200]); return; }
   if (today() !== lastDay) { if (viewDay === lastDay) viewDay = today(); lastDay = today(); render(); return; }
@@ -597,7 +607,7 @@ setInterval(() => {
     else { const last = S.entries.filter(e => e.end != null).sort((a, b) => b.end - a.end)[0]; if (last && last.end > today() - 12 * HOUR) el.textContent = clock(Date.now() - last.end); }
   }
   const m = new Date().getMinutes();
-  if (m !== lastMin) {
+  if (m !== lastMin && !pressing) { // 指で押している最中に画面を作り直すとタップが効かなくなるので待つ
     lastMin = m;
     if (!$('#sheet').classList.contains('open') && (view === 'home' || (view === 'line' && viewDay === today()))) render(); // 合計・帯・止め忘れ表示を毎分更新
   }
