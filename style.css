@@ -99,7 +99,8 @@ h2 small{font-weight:500;color:var(--faint);letter-spacing:0}
 .tl .hr{position:absolute;left:0;right:0;border-top:1px solid var(--line);height:0}
 .tl .hr span{position:absolute;left:-44px;top:-8px;width:38px;text-align:right;font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums}
 .tl .hr.half{border-top-style:dashed;opacity:.5}
-.blk{position:absolute;left:6px;right:2px;border-radius:8px;background:color-mix(in srgb,var(--c) 30%,var(--card));border-left:4px solid var(--c);padding:3px 8px;text-align:left;overflow:hidden;font-size:12px;line-height:1.3;display:flex;flex-direction:column}
+.warn{margin-top:10px;padding:9px 12px;border-radius:10px;background:rgba(255,176,32,.14);color:#FFB020;font-size:13px;font-weight:700}
+.blk{position:absolute;left:6px;right:2px;border-radius:8px;background:var(--card2);background:color-mix(in srgb,var(--c) 30%,var(--card));border-left:4px solid var(--c);padding:3px 8px;text-align:left;overflow:hidden;font-size:12px;line-height:1.3;display:flex;flex-direction:column}
 .blk b{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .blk span{color:var(--sub);font-variant-numeric:tabular-nums;white-space:nowrap}
 .blk.thin{padding:0 8px;flex-direction:row;align-items:center;gap:6px}

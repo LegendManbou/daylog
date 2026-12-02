@@ -52,15 +52,34 @@ function vibrate(p = 12) { try { navigator.vibrate && navigator.vibrate(p); } ca
 function fresh() {
   return { v: 1, subjects: [{ id: BREAK_ID, name: '休憩', color: '#94A3B8', system: true }], entries: [], prompt: DEFAULT_PROMPT, video: { 5: 0, 10: 0, 15: 0 }, lastSubject: null };
 }
+/* 壊れた／書き換えられたデータで画面が落ちないように整える */
+function sanitize(d) {
+  const okColor = c => typeof c === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(c);
+  const s = Object.assign(fresh(), d);
+  s.subjects = d.subjects.filter(x => x && typeof x.id === 'string' && typeof x.name === 'string')
+    .map(x => ({ ...x, name: x.name.slice(0, 40), color: okColor(x.color) ? x.color : '#64748B' }));
+  if (!s.subjects.some(x => x.id === BREAK_ID)) s.subjects.unshift(fresh().subjects[0]);
+  s.entries = d.entries.filter(e => e && typeof e.id === 'string' && Number.isFinite(e.start) && (e.end == null || (Number.isFinite(e.end) && e.end > e.start)));
+  const run = s.entries.filter(e => e.end == null);
+  run.slice(0, -1).forEach(e => { e.end = Math.min(Date.now(), e.start + MIN); }); // 記録中は1つだけ
+  if (typeof s.prompt !== 'string') s.prompt = DEFAULT_PROMPT;
+  if (!s.video || typeof s.video !== 'object') s.video = fresh().video;
+  return s;
+}
 function load() {
   try {
     const s = JSON.parse(localStorage.getItem(KEY));
-    if (s && Array.isArray(s.subjects) && Array.isArray(s.entries)) return Object.assign(fresh(), s);
+    if (s && Array.isArray(s.subjects) && Array.isArray(s.entries)) return sanitize(s);
   } catch (e) { }
   return fresh();
 }
 let S = load();
-function save() { localStorage.setItem(KEY, JSON.stringify(S)); }
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(S)); }
+  catch (e) { toast('保存できませんでした（ブラウザの容量／プライベートモードを確認）'); }
+}
+// ブラウザが容量不足のときに記録を勝手に消さないよう、永続保存をお願いしておく
+try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { }
 
 let view = 'home';
 let viewDay = today();
@@ -151,7 +170,7 @@ function buildCopy(ds) {
   const { segs, gaps } = daySegments(ds);
   const isToday = ds === today();
   const items = [
-    ...segs.map(s => ({ a: s.a, b: s.b, name: subj(s.e.subjectId).name, live: s.e.end == null })),
+    ...segs.map(s => ({ a: s.a, b: s.b, name: subj(s.e.subjectId).name, live: s.e.end == null && isToday })),
     ...gaps.map(g => ({ a: g.a, b: g.b, name: '空白' })),
   ].filter(i => i.b - i.a >= MIN).sort((x, y) => x.a - y.a);
   const lines = items.map(i => `${hm(i.a, ds)}-${i.live ? '現在' : hm(i.b, ds)}　${i.name}（${dur(i.b - i.a)}）`);
@@ -197,8 +216,9 @@ function nowCardHTML() {
       <div class="lbl"><span class="dot"></span>記録中</div>
       <div class="name">${esc(s.name)}</div>
       <div class="big" id="tick">${clock(now - r.start)}</div>
-      <div class="meta">${hm(r.start)} から</div>
-      <div class="row"><button class="btn stop" data-act="stop">■ 停止</button></div>
+      <div class="meta">${dayStart(r.start) === today() ? '' : '昨日の '}${hm(r.start)} から</div>
+      ${now - r.start > 3 * HOUR ? `<div class="warn">3時間以上つづいています。止め忘れていたら「時間を直す」で終了時刻を直せます。</div>` : ''}
+      <div class="row">${now - r.start > 3 * HOUR ? `<button class="btn" data-act="fixLong" data-id="${r.id}">時間を直す</button>` : ''}<button class="btn stop" data-act="stop">■ 停止</button></div>
     </div>`;
   }
   const last = S.entries.filter(e => e.end != null).sort((a, b) => b.end - a.end)[0];
@@ -267,7 +287,7 @@ function renderLine() {
     if (h < 24) hours += `<div class="hr half" style="top:${h * PXH + PXH / 2}px"></div>`;
   }
   const blocks = segs.map(s => {
-    const sb = subj(s.e.subjectId), top = y(s.a), h = Math.max(4, y(s.b) - top), live = s.e.end == null;
+    const sb = subj(s.e.subjectId), top = y(s.a), h = Math.max(4, y(s.b) - top), live = s.e.end == null && isT;
     return `<button class="blk ${h < 34 ? 'thin' : ''} ${live ? 'live' : ''}" style="top:${top}px;height:${h}px;--c:${sb.color}" data-act="edit" data-id="${s.e.id}">
       <b>${esc(sb.name)}</b><span>${hm(s.a, ds)} – ${live ? '記録中' : hm(s.b, ds)} ・ ${dur(s.b - s.a)}</span></button>`;
   }).join('');
@@ -486,9 +506,22 @@ const ACT = {
   doCopy: async () => { const ok = await copyText($('#cText').value); toast(ok ? 'コピーしました。AI に貼り付けてください' : 'コピーできませんでした。長押しで選択してください'); if (ok) { vibrate(); closeSheet(); } },
   close: () => closeSheet(),
   resetPrompt: () => { S.prompt = DEFAULT_PROMPT; save(); render(); toast('初期の文に戻しました'); },
-  export: () => {
-    const blob = new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' });
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `daylog-backup-${isoDate(today())}.json`;
+  fixLong: el => {
+    // 止め忘れ：いったん今で止めてから編集画面を開く
+    const r = running(); if (!r || r.id !== el.dataset.id) return;
+    stopRunning(); save(); render();
+    const e = S.entries.find(x => x.id === el.dataset.id); if (e) entrySheet(e);
+  },
+  export: async () => {
+    const name = `daylog-backup-${isoDate(today())}.json`;
+    const json = JSON.stringify(S, null, 1);
+    // スマホ（特にiPhoneのホーム画面アプリ）はダウンロードが効かないことがあるので、共有シートを優先
+    try {
+      const file = new File([json], name, { type: 'application/json' });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: name }); return; }
+    } catch (e) { if (e && e.name === 'AbortError') return; }
+    const blob = new Blob([json], { type: 'application/json' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   },
   import: () => {
@@ -498,7 +531,7 @@ const ACT = {
         const d = JSON.parse(await inp.files[0].text());
         if (!Array.isArray(d.subjects) || !Array.isArray(d.entries)) throw 0;
         if (!confirm(`記録 ${d.entries.length} 件を読み込みます。今の記録は置き換えられます。よろしいですか？`)) return;
-        S = Object.assign(fresh(), d); save(); render(); toast('読み込みました');
+        S = sanitize(d); save(); render(); toast('読み込みました');
       } catch (e) { toast('読み込めないファイルです'); }
     };
     inp.click();
@@ -545,7 +578,10 @@ setInterval(() => {
     else { const last = S.entries.filter(e => e.end != null).sort((a, b) => b.end - a.end)[0]; if (last && last.end > today() - 12 * HOUR) el.textContent = clock(Date.now() - last.end); }
   }
   const m = new Date().getMinutes();
-  if (m !== lastMin) { lastMin = m; if (view === 'line' && viewDay === today() && !$('#sheet').classList.contains('open')) renderLine(); if (view === 'home') { const st = $('.strip'); if (st) st.outerHTML = stripHTML(today()); } }
+  if (m !== lastMin) {
+    lastMin = m;
+    if (!$('#sheet').classList.contains('open') && (view === 'home' || (view === 'line' && viewDay === today()))) render(); // 合計・帯・止め忘れ表示を毎分更新
+  }
 }, 1000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { settle(); if (!$('#sheet').classList.contains('open')) render(); } });
 window.addEventListener('storage', e => { if (e.key === KEY) { S = load(); render(); } });
