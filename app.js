@@ -60,7 +60,7 @@ function addDays(ds, n) { const d = new Date(ds); d.setDate(d.getDate() + n); re
 function weekStart(ds) { const d = new Date(ds); return addDays(dayStart(ds), -((d.getDay() + 6) % 7)); } // 月曜はじまり
 const weekDays = ws => [0, 1, 2, 3, 4, 5, 6].map(i => addDays(ws, i));
 function hm(t, ds) { if (ds != null && t >= addDays(ds, 1)) return '24:00'; const d = new Date(t); return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
-function dur(ms) { const m = Math.round(ms / MIN), h = Math.floor(m / 60), mm = m % 60; return h ? (mm ? `${h}時間${mm}分` : `${h}時間`) : `${mm}分`; }
+function dur(ms) { const m = Math.floor(ms / MIN), h = Math.floor(m / 60), mm = m % 60; return h ? (mm ? `${h}時間${mm}分` : `${h}時間`) : `${mm}分`; }
 function clock(ms) { const s = Math.max(0, Math.floor(ms / 1000)); return `${Math.floor(s / 3600)}:${pad(Math.floor(s % 3600 / 60))}:${pad(s % 60)}`; }
 function mmss(ms) { const s = Math.max(0, Math.ceil(ms / 1000)); return `${Math.floor(s / 60)}:${pad(s % 60)}`; }
 function dateLabel(ds) { const d = new Date(ds); return `${d.getMonth() + 1}月${d.getDate()}日(${WD[d.getDay()]})`; }
@@ -122,7 +122,9 @@ function sanitize(d) {
       system: isSys(x.id) || undefined,
     }));
   for (const sys of SYS) if (!s.subjects.some(x => x.id === sys.id)) s.subjects.push({ ...sys });
-  s.entries = d.entries.filter(e => e && okId(e.id) && okId(e.subjectId) && Number.isFinite(e.start) && (e.end == null || (Number.isFinite(e.end) && e.end > e.start)))
+  // 2000年〜現在+1年の範囲だけ（極端な値だと日数ループで固まるため）
+  const okT = t => Number.isFinite(t) && t > 946684800000 && t < Date.now() + 366 * DAYMS;
+  s.entries = d.entries.filter(e => e && okId(e.id) && okId(e.subjectId) && okT(e.start) && (e.end == null ? e.start <= Date.now() : okT(e.end) && e.end > e.start))
     .map(e => {
       const x = { ...e };
       if (x.end != null || !Number.isFinite(x.plannedEnd)) delete x.plannedEnd;
@@ -134,7 +136,8 @@ function sanitize(d) {
       return x;
     });
   const run = s.entries.filter(e => e.end == null);
-  run.slice(0, -1).forEach(e => { e.end = Math.min(Date.now(), e.start + MIN); delete e.plannedEnd; }); // 記録中は1つだけ
+  // 記録中は1つだけ：いちばん新しく始めたものを残し、ほかは次の開始時刻で終える
+  run.sort((a, b) => a.start - b.start).slice(0, -1).forEach((e, i) => { e.end = Math.max(e.start + 1000, Math.min(Date.now(), run[i + 1].start)); delete e.plannedEnd; delete e.pomoEnd; });
   if (typeof s.prompt !== 'string') s.prompt = DEFAULT_PROMPT;
   if (typeof s.promptWeek !== 'string') s.promptWeek = DEFAULT_PROMPT_WEEK;
   const v = s.video && typeof s.video === 'object' ? s.video : {};
@@ -155,7 +158,7 @@ function sanitize(d) {
     plans[k] = {
       goal: typeof pl.goal === 'string' ? pl.goal.slice(0, 200) : '',
       tasks: (Array.isArray(pl.tasks) ? pl.tasks : []).filter(t => t && okId(t.id) && typeof t.text === 'string' && t.text.trim()).slice(0, 100)
-        .map(t => ({ id: t.id, text: t.text.trim().slice(0, 200), done: t.done === true, ...(okId(t.subjectId) ? { subjectId: t.subjectId } : {}), ...(t.carried === true ? { carried: true } : {}) })),
+        .map(t => ({ id: t.id, text: t.text.trim().slice(0, 200), done: t.done === true, ...(okId(t.subjectId) ? { subjectId: t.subjectId } : {}), ...(t.carried === true ? { carried: true } : {}), ...(okKey(t.from) ? { from: t.from } : {}) })),
     };
   }
   s.plans = plans;
@@ -170,6 +173,8 @@ function load() {
     const s = JSON.parse(localStorage.getItem(KEY));
     if (s && Array.isArray(s.subjects) && Array.isArray(s.entries)) return sanitize(s);
   } catch (e) { }
+  // 読めないデータでも上書きで消さないよう、別の名前で残しておく
+  try { const raw = localStorage.getItem(KEY); if (raw && raw !== 'null') localStorage.setItem(KEY + '.corrupt-' + Date.now(), raw); } catch (e) { }
   return fresh();
 }
 let S = load();
@@ -203,7 +208,7 @@ function settle() {
     if (r.plannedEnd && now >= r.plannedEnd) {
       const t = r.plannedEnd; r.end = t; delete r.plannedEnd; changed = true;
       // 作業への自動復帰は、アプリを見ているときだけ（離れている間に勝手に記録を作らない）
-      if (r.pomoResume && S.pomo.on && !document.hidden && now - t < 90000 && subjAlive(r.pomoResume)) {
+      if (r.pomoResume && !isSys(r.pomoResume) && S.pomo.on && !document.hidden && now - t < 90000 && subjAlive(r.pomoResume)) {
         S.entries.push({ id: uid(), subjectId: r.pomoResume, start: t, end: null, pomoEnd: t + S.pomo.work * MIN, pomoN: (r.pomoN || 0) + 1 });
         pomoEvent = 'work';
       } else pomoEvent = 'breakEnd';
@@ -227,7 +232,8 @@ function streak() {
   for (const e of S.entries) {
     if (isSys(e.subjectId)) continue;
     const end = e.end ?? Date.now(); if (end - e.start < MIN) continue;
-    for (let d = dayStart(e.start); d < end; d = addDays(d, 1)) days.add(d);
+    for (let d = dayStart(e.start); d < end; d = addDays(d, 1))
+      if (Math.min(end, addDays(d, 1)) - Math.max(e.start, d) >= MIN) days.add(d); // その日に1分以上あるときだけ数える
   }
   let d = today(), n = 0;
   if (!days.has(d)) d = addDays(d, -1);
@@ -246,8 +252,10 @@ function offerMemo(e, msg) {
   snack(msg, '📝 メモを書く', () => { const x = S.entries.find(z => z.id === e.id); if (x) entrySheet(x, null, null, true); });
 }
 function toggleSubject(id) {
-  settle();
+  const before = running(); settle();
   const r = running(), now = Date.now();
+  // 休憩が終わった瞬間に押したとき、自動で再開した作業を止めてしまわないようにする
+  if (r && r !== before && r.subjectId === id) { vibrate(); save(); render(); return; }
   if (r && r.subjectId === id && !r.plannedEnd) {
     const f = stopRunning(now);
     if (id === SLEEP_ID) toast('おはようございます ☀');
@@ -256,7 +264,8 @@ function toggleSubject(id) {
   } else {
     const prev = stopRunning(now);
     const e = { id: uid(), subjectId: id, start: now, end: null };
-    if (!isSys(id) && S.pomo.on) { e.pomoEnd = now + S.pomo.work * MIN; e.pomoN = 1; unlockAudio(); }
+    // ポモドーロの休憩中に同じ科目を押して戻ったときは回数を引き継ぐ（長い休憩が来るように）
+    if (!isSys(id) && S.pomo.on) { e.pomoEnd = now + S.pomo.work * MIN; e.pomoN = prev && prev.subjectId === BREAK_ID && prev.pomoResume === id ? (prev.pomoN || 0) + 1 : 1; unlockAudio(); }
     S.entries.push(e);
     if (!isSys(id)) S.lastSubject = id;
     const msg = id === SLEEP_ID ? 'おやすみなさい 🌙' : `${subj(id).name} を開始`;
@@ -295,10 +304,15 @@ function commit(e) {
   save();
 }
 /* 消す・上書きする操作は、あとから「元に戻す」ができるようにする */
-function undoable(msg, fn) {
+function undoable(msg, fn, onUndo) {
   const snap = JSON.stringify(S);
   fn();
-  snack(msg, '元に戻す', () => { S = sanitize(JSON.parse(snap)); save(); closeSheet(); render(); toast('元に戻しました'); }, 8000);
+  const after = JSON.stringify(S);
+  snack(msg, '元に戻す', () => {
+    // そのあとに別の操作（タイマー開始・チェックなど）があれば、それを消さないよう戻さない
+    if (JSON.stringify(S) !== after) { toast('そのあとの操作があるため元に戻せません'); return; }
+    S = sanitize(JSON.parse(snap)); if (onUndo) onUndo(); save(); closeSheet(); render(); toast('元に戻しました');
+  }, 8000);
 }
 
 /* 1日分の区間（0:00〜24:00 で切り取り）と空白 */
@@ -344,7 +358,7 @@ function dayLines(ds) {
 }
 function goalText(id, ms, days = 1) {
   const g = (subj(id).goal || 0) * days * MIN;
-  return g ? `（目標 ${dur(g)}・${Math.round(ms / g * 100)}%）` : '';
+  return g ? `（目標 ${dur(g)}・${Math.floor(ms / g * 100)}%）` : '';
 }
 /* AI用コピーに入れる目標とタスク（kind: 'd' = その日 / 'w' = その週） */
 function taskLine(t) { const s = subjOf(t); return `${t.done ? '✓' : '□'} ${t.text}${s ? `［${s.name}］` : ''}${t.carried ? '（次へ繰り越し）' : ''}`; }
@@ -385,9 +399,10 @@ function copySync(text) {
   document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, text.length); let ok = false; try { ok = document.execCommand('copy'); } catch (e) { }
   ta.remove(); return ok;
 }
+// iPhone は await のあとだとタップ扱いにならず失敗するので、先に同期のコピーを試す
 async function copyText(text) {
-  try { await navigator.clipboard.writeText(text); return true; }
-  catch (e) { return copySync(text); }
+  if (copySync(text)) return true;
+  try { await navigator.clipboard.writeText(text); return true; } catch (e) { return false; }
 }
 
 /* ---------- render ---------- */
@@ -399,7 +414,14 @@ function render() {
   if (view === 'set') renderSet();
   if (view === 'goal') renderGoal();
 }
+/* 裏で起きる再描画（時間切れ・日付の変わり目・同期など）は、入力中の文字やキーボードを消さないように待つ */
+function bgRender() {
+  const a = document.activeElement;
+  if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.closest('.view')) return;
+  render();
+}
 
+function dayPre(t) { const n = Math.round((today() - dayStart(t)) / DAYMS); return n <= 0 ? '' : n === 1 ? '昨日の ' : md(dayStart(t)) + ' '; }
 function nowCardHTML() {
   const r = running(), now = Date.now();
   if (r && r.plannedEnd) {
@@ -410,7 +432,7 @@ function nowCardHTML() {
       <div class="big" id="tick">${mmss(left)}</div>
       <div class="meta">${hm(r.start)} から ・ ${hm(r.plannedEnd)} に${pomo ? `「${esc(subj(r.pomoResume).name)}」を自動で再開` : '自動で終了'}</div>
       <div class="prog"><i id="tickbar" style="width:${Math.min(100, (now - r.start) / total * 100)}%"></i></div>
-      <div class="row">${VIDEOS[r.mins] ? `<button class="btn" data-act="video" data-m="${r.mins}">▶ 動画を開く</button>` : ''}<button class="btn ${pomo ? 'go' : 'stop'}" data-act="stop">${pomo ? '作業に戻る' : '休憩を終える'}</button></div>
+      <div class="row">${VIDEOS[r.mins] && VIDEOS[r.mins][S.video[r.mins]] ? `<button class="btn" data-act="video" data-m="${r.mins}">▶ 動画を開く</button>` : ''}<button class="btn ${pomo ? 'go' : 'stop'}" data-act="stop">${pomo ? '作業に戻る' : '休憩を終える'}</button></div>
     </div>`;
   }
   if (r && r.pomoEnd) {
@@ -428,8 +450,9 @@ function nowCardHTML() {
     return `<div class="now live" style="--c:${subj(SLEEP_ID).color}">
       <div class="lbl"><span class="dot"></span>睡眠中</div>
       <div class="big" id="tick">${clock(now - r.start)}</div>
-      <div class="meta">${dayStart(r.start) === today() ? '' : '昨日の '}${hm(r.start)} に就寝</div>
-      <div class="row"><button class="btn go" data-act="stop">☀ おはよう（起床）</button></div>
+      <div class="meta">${dayPre(r.start)}${hm(r.start)} に就寝</div>
+      ${now - r.start > 14 * HOUR ? `<div class="warn">14時間以上つづいています。起床を押し忘れていたら「時間を直す」で直せます。</div>` : ''}
+      <div class="row">${now - r.start > 14 * HOUR ? `<button class="btn" data-act="fixLong" data-id="${r.id}">時間を直す</button>` : ''}<button class="btn go" data-act="stop">☀ おはよう（起床）</button></div>
     </div>`;
   }
   if (r) {
@@ -438,7 +461,7 @@ function nowCardHTML() {
       <div class="lbl"><span class="dot"></span>記録中</div>
       <div class="name">${esc(s.name)}</div>
       <div class="big" id="tick">${clock(now - r.start)}</div>
-      <div class="meta">${dayStart(r.start) === today() ? '' : '昨日の '}${hm(r.start)} から${r.note ? ` ・ ${esc(r.note)}` : ''}</div>
+      <div class="meta">${dayPre(r.start)}${hm(r.start)} から${r.note ? ` ・ ${esc(r.note)}` : ''}</div>
       ${long ? `<div class="warn">3時間以上つづいています。止め忘れていたら「時間を直す」で終了時刻を直せます。</div>` : ''}
       <div class="row">${long ? `<button class="btn" data-act="fixLong" data-id="${r.id}">時間を直す</button>` : `<button class="btn" data-act="edit" data-id="${r.id}">📝 メモ</button>`}<button class="btn stop" data-act="stop">■ 停止</button></div>
     </div>`;
@@ -676,21 +699,23 @@ function syncFail(e) {
 }
 function scheduleSync() {
   const c = syncCfg(); if (!c.gistId || !c.auto) return;
+  if (!c.dirty) setSync({ ...c, dirty: true }); // 送る前にアプリが閉じられても、次に開いたとき送れるように
   clearTimeout(syncT); syncT = setTimeout(() => { syncT = null; syncPush().catch(syncFail); }, 15000);
 }
 async function syncPush(force) {
-  const c = syncCfg(); if (!c.gistId || syncBusy) return;
-  if (!force && !S.entries.length) return; // 空のデータでクラウドを上書きしない（全消去の事故防止）
+  const c = syncCfg(); if (!c.gistId) return;
+  if (syncBusy) { scheduleSync(); return 'busy'; } // 実行中なら、あとでもう一度
+  if (!force && !S.entries.length) return 'empty'; // 空のデータでクラウドを上書きしない（全消去の事故防止）
   syncBusy = true;
   try {
     if (!force) {
       const g = await gh('/gists/' + c.gistId);
-      if (c.syncedAt && Date.parse(g.updated_at) > c.syncedAt + 2000) { syncConflict = true; render(); return 'conflict'; }
+      if (c.syncedAt && Date.parse(g.updated_at) > c.syncedAt + 2000) { syncConflict = true; if (!sheetOpen()) bgRender(); return 'conflict'; }
     }
     const r = await gh('/gists/' + c.gistId, { method: 'PATCH', body: JSON.stringify({ files: { [GIST_FILE]: { content: payload() } } }) });
-    setSync({ ...syncCfg(), syncedAt: Date.parse(r.updated_at), lastPush: Date.now() });
+    setSync({ ...syncCfg(), syncedAt: Date.parse(r.updated_at), lastPush: Date.now(), dirty: false });
     syncConflict = false; syncErrMsg = '';
-    if (view === 'set') render();
+    if (view === 'set') bgRender();
     return 'ok';
   } finally { syncBusy = false; }
 }
@@ -698,7 +723,10 @@ async function syncPull() {
   const c = syncCfg(); if (!c.gistId) return;
   const g = await gh('/gists/' + c.gistId);
   const d = await readGist(g);
-  undoable('クラウドの記録を読み込みました', () => { S = sanitize(d); localStorage.setItem(KEY, JSON.stringify(S)); });
+  const keep = { lastBackup: S.lastBackup, backupSnooze: S.backupSnooze }; // バックアップの日付はこの端末のもの
+  undoable('クラウドの記録を読み込みました', () => { S = Object.assign(sanitize(d), keep); localStorage.setItem(KEY, JSON.stringify(S)); },
+    // 元に戻したら「クラウドの方が新しい」状態に戻し、古いデータでクラウドを上書きしないようにする
+    () => { setSync({ ...syncCfg(), syncedAt: c.syncedAt }); syncConflict = true; });
   setSync({ ...syncCfg(), syncedAt: Date.parse(g.updated_at), lastPull: Date.now() });
   syncConflict = false; syncErrMsg = '';
   render();
@@ -708,7 +736,8 @@ async function syncCheck() {
   try {
     const g = await gh('/gists/' + c.gistId);
     const newer = c.syncedAt && Date.parse(g.updated_at) > c.syncedAt + 2000;
-    if (newer !== syncConflict) { syncConflict = newer; if (!sheetOpen()) render(); }
+    if (newer !== syncConflict) { syncConflict = newer; if (!sheetOpen()) bgRender(); }
+    if (!newer && c.dirty && c.auto && !syncT) scheduleSync(); // 前回送りきれなかった変更
   } catch (e) { syncFail(e); }
 }
 function syncSectionHTML() {
@@ -762,15 +791,21 @@ function taskRow(t, key) {
   </div>`;
 }
 /* 前の期間の未完了タスク（今の期間を見ているときだけ繰り越しを提案） */
-function carryCandidates(lv, ps) {
-  const key = pKey(lv, ps);
-  if (ps !== pStart(lv, today()) || S.carryDone[key]) return [];
-  const prev = S.plans[pKey(lv, pAdd(lv, ps, -1))];
-  return prev ? prev.tasks.filter(t => !t.done && !t.carried) : [];
+/* 開かなかった日（週・月）があっても、さかのぼっていちばん近い未完了を見つける */
+function carrySource(lv, ps) {
+  if (ps !== pStart(lv, today()) || S.carryDone[pKey(lv, ps)]) return null;
+  let q = pAdd(lv, ps, -1);
+  for (let i = 0; i < { y: 2, m: 12, w: 8, d: 31 }[lv]; i++, q = pAdd(lv, q, -1)) {
+    const key = pKey(lv, q), pl = S.plans[key];
+    if (pl && pl.tasks.length) { const c = pl.tasks.filter(t => !t.done && !t.carried); return c.length ? { key, ps: q, tasks: c } : null; }
+  }
+  return null;
 }
+function carryCandidates(lv, ps) { const s = carrySource(lv, ps); return s ? s.tasks : []; }
 function carryHTML(lv, ps) {
-  const c = carryCandidates(lv, ps); if (!c.length) return '';
-  return `<div class="banner"><div>↪ ${LV_PREV[lv]}の未完了が${c.length}件あります：${c.slice(0, 3).map(t => esc(t.text)).join('、')}${c.length > 3 ? ' ほか' : ''}</div>
+  const src = carrySource(lv, ps); if (!src) return '';
+  const c = src.tasks, when = pAdd(lv, src.ps, 1) === ps ? LV_PREV[lv] : pLabel(lv, src.ps);
+  return `<div class="banner"><div>↪ ${when}の未完了が${c.length}件あります：${c.slice(0, 3).map(t => esc(t.text)).join('、')}${c.length > 3 ? ' ほか' : ''}</div>
     <div class="row2"><button class="btn go" data-act="carry" data-lv="${lv}" data-ps="${ps}">${LV_NOW[lv]}に繰り越す</button><button class="btn ghost" data-act="carrySkip" data-lv="${lv}" data-ps="${ps}">しない</button></div></div>`;
 }
 function goalCardHTML() {
@@ -818,7 +853,7 @@ function renderGoal() {
     <p class="note">✓ をタップで完了、文字をタップで編集・削除。科目つきのタスクは ▶ でそのままタイマーを開始できます（記録のメモにタスク名が入ります）。</p>
   `;
   $('#pGoal').addEventListener('input', e => { plan(key, true).goal = e.target.value.trim().slice(0, 100); save(); });
-  $('#newTask').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); ACT.taskAdd({ dataset: { k: key } }); } });
+  $('#newTask').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); ACT.taskAdd({ dataset: { k: key } }); } });
 }
 function finalSheet() {
   openSheet(`${sheetTitle('🎯 最終ゴール')}
@@ -830,7 +865,7 @@ function taskSheet(key, id) {
   const t = findTask(key, id); if (!t) return;
   openSheet(`${sheetTitle('タスクを編集')}
     <label class="field"><span>やること</span><input class="input" id="tText" maxlength="100" value="${esc(t.text)}"></label>
-    <label class="field"><span>科目</span><select class="input" id="tSub"><option value="">科目なし</option>${userSubjects().map(s => `<option value="${s.id}" ${s.id === t.subjectId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
+    <label class="field"><span>科目</span><select class="input" id="tSub"><option value="">科目なし</option>${t.subjectId && !userSubjects().some(s => s.id === t.subjectId) && S.subjects.some(s => s.id === t.subjectId) ? `<option value="${t.subjectId}" selected>${esc(subj(t.subjectId).name)}（削除済み）</option>` : ''}${userSubjects().map(s => `<option value="${s.id}" ${s.id === t.subjectId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
     <div class="row2"><button class="btn ghost danger-t" data-act="taskDel" data-k="${key}" data-id="${id}">削除</button><button class="btn go" data-act="taskSave" data-k="${key}" data-id="${id}">保存</button></div>`);
 }
 /* AI に計画を作ってもらう依頼文 */
@@ -841,7 +876,7 @@ function buildPlanPrompt() {
   return `あなたは学習計画のコーチです。次の最終ゴールに向けて、具体的な計画を立ててください。
 
 最終ゴール：${S.goal.text || '（未設定）'}
-期限：${S.goal.deadline ? `${isoDate(S.goal.deadline)}（あと${daysLeft()}日）` : '未定'}
+期限：${S.goal.deadline ? `${isoDate(S.goal.deadline)}（${leftText()}）` : '未定'}
 今日：${isoDate(t)}(${WD[new Date(t).getDay()]})
 科目：${subs.length ? subs.join('、') : '（未登録）'}
 ${cur.length ? `今立てている目標：\n${cur.join('\n')}\n` : ''}
@@ -872,29 +907,43 @@ ${cur.length ? `今立てている目標：\n${cur.join('\n')}\n` : ''}
 }
 function parsePlan(text) {
   const out = [], subs = userSubjects();
-  let cur = null;
-  for (let line of String(text).split(/\r?\n/)) {
-    line = line.trim().replace(/^\*\*|\*\*$/g, '');
-    if (!line || line.startsWith('```')) continue;
-    let m = line.match(/^#+\s*(年|月|週|日)\s*[:：]?\s*(\d{4})(?:[-/年.](\d{1,2}))?(?:[-/月.](\d{1,2}))?/);
+  let cur = null, fences = 0;
+  for (let line of String(text).normalize('NFKC').split(/\r?\n/)) {
+    line = line.trim().replace(/\*\*/g, '').trim();
+    if (line.startsWith('```')) { if (++fences >= 2 && out.length) break; continue; } // コードブロックのあとの補足は読まない
+    if (!line) continue;
+    let m = line.match(/^#+\s*#?\s*(年|月|週|日)\s*[:：]?\s*(.*)$/);
     if (m) {
-      const lv = { 年: 'y', 月: 'm', 週: 'w', 日: 'd' }[m[1]], yy = +m[2];
-      if (yy < 2000 || yy > 2100) { cur = null; continue; }
-      const ps = pStart(lv, new Date(yy, m[3] ? +m[3] - 1 : 0, m[4] ? +m[4] : 1).getTime());
+      cur = null;
+      const lv = { 年: 'y', 月: 'm', 週: 'w', 日: 'd' }[m[1]];
+      let y, mo = 1, d = 1;
+      if (lv === 'y') { const dm = m[2].match(/^(\d{4})/); if (!dm) continue; y = +dm[1]; }
+      else {
+        const dm = m[2].match(/^(?:(\d{4})\s*[-/年.]\s*)?(\d{1,2})(?:\s*[-/月.]\s*(\d{1,2}))?/);
+        if (!dm || (lv !== 'm' && !dm[3])) continue;
+        mo = +dm[2]; d = dm[3] ? +dm[3] : 1;
+        // 年が書いていなければ今年（今より半年以上前の月なら来年）
+        const now = new Date();
+        y = dm[1] ? +dm[1] : now.getFullYear() + (mo < now.getMonth() + 1 - 6 ? 1 : 0);
+      }
+      if (y < 2000 || y > 2100 || mo < 1 || mo > 12) continue;
+      const dt = new Date(y, mo - 1, d);
+      if (dt.getMonth() !== mo - 1 || dt.getDate() !== d) continue; // 2月30日などは取り込まない
+      const ps = pStart(lv, dt.getTime());
       cur = { lv, ps, key: pKey(lv, ps), goal: '', tasks: [] }; out.push(cur); continue;
     }
+    if (line.startsWith('#')) { cur = null; continue; } // 読めない見出しの下は前の期間に混ぜない
     if (!cur) continue;
-    m = line.match(/^目標\s*[:：]\s*(.+)$/);
+    m = line.match(/^(?:[-・*●□+•]\s*)?目標\s*[:：]\s*(.+)$/);
     if (m) { cur.goal = m[1].trim().slice(0, 100); continue; }
-    m = line.match(/^(?:[-・*●□]|\d+[.)．])\s*(?:\[[ x]\]\s*)?(.+)$/);
+    m = line.match(/^(?:[-・*●□+•]|\d+[.)．])\s*(?:\[[ xX✓]\]\s*)?(.+)$/);
     if (m) {
       let tx = m[1].trim(), sid;
-      const sm = tx.match(/\s*[\[［【](.+?)[\]］】]\s*$/);
+      const sm = tx.match(/\s*[\[［【]([^\]］】]+)[\]］】]\s*$/);
       if (sm) {
         const nm = sm[1].trim();
         const s = subs.find(x => x.name === nm) || subs.find(x => nm.includes(x.name) || x.name.includes(nm));
-        if (s) sid = s.id;
-        tx = tx.slice(0, sm.index).trim();
+        if (s) { sid = s.id; tx = tx.slice(0, sm.index).trim(); } // 科目でない［30分］などは残す
       }
       if (tx) cur.tasks.push({ text: tx.slice(0, 100), subjectId: sid });
     }
@@ -949,8 +998,11 @@ function saveSubject(id) {
   const name = nameEl.value.trim();
   const goal = +($('#sGoal') || {}).value || 0;
   if (!name) { $('#sErr').textContent = '名前を入力してください'; return; }
-  if (userSubjects().some(s => s.name === name && s.id !== id)) { $('#sErr').textContent = '同じ名前の科目があります'; return; }
+  // 休憩・睡眠と同じ名前もだめ（記録やAI用コピーで見分けがつかなくなる）
+  if (S.subjects.some(s => !s.deleted && s.name === name && s.id !== id)) { $('#sErr').textContent = '同じ名前の科目があります'; return; }
+  const dead = !id && S.subjects.find(s => s.deleted && !s.system && s.name === name);
   if (id) { const s = subj(id); s.name = name; s.color = color; s.goal = goal; }
+  else if (dead) { delete dead.deleted; Object.assign(dead, { color, goal }); S.subjects.push(S.subjects.splice(S.subjects.indexOf(dead), 1)[0]); } // 消した科目を同じ名前で作り直したら、前の記録とつなげる
   else S.subjects.push({ id: uid(), name, color, goal });
   save(); closeSheet(); render(); toast(id ? '保存しました' : `「${name}」を追加しました`);
 }
@@ -991,17 +1043,26 @@ function saveEntry(id, base) {
   const note = $('#eNote').value.trim().slice(0, 100);
   const old = id ? S.entries.find(e => e.id === id) : null;
   const now = Date.now();
-  let a = toT(av);
+  const live = !$('#eB'); // 「記録中」として開いた画面か
+  if (live && (!old || old.end != null)) return err('この記録はすでに終了しました。閉じて開き直してください');
+  // 時刻を変えていなければ元の時刻（秒まで）をそのまま使う：隣の記録と数十秒重なる誤判定を防ぐ
+  let a = old && av === hm(old.start) ? old.start : toT(av);
+  // 日付をまたいだ記録で、翌日（前日）の時刻に直したときは日付も合わせる
+  if (old && a !== old.start) { if (a < old.start - 12 * HOUR) a = addDays(a, 1); else if (a > old.start + 12 * HOUR) a = addDays(a, -1); }
   let e;
-  if (old && old.end == null) {
+  if (live) {
     if (a > now) return err('開始は現在より前にしてください');
     e = { ...old, subjectId: sub, start: a };
     if (e.plannedEnd && sub !== BREAK_ID) { delete e.plannedEnd; delete e.mins; }
+    if (isSys(sub)) { delete e.pomoEnd; delete e.pomoN; } // 休憩・睡眠にポモドーロの切り替えを残さない
+    if (sub !== BREAK_ID) delete e.pomoResume;
   } else {
     const bv = $('#eB').value; if (!bv) return err('終了時刻を入力してください');
-    let b = toT(bv);
-    if (b <= a) b = addDays(b, 1);
+    let b, rolled = false;
+    if (old && old.end != null && bv === hm(old.end) && old.end > a) b = old.end; // 24時間以上の記録も縮めない
+    else { b = toT(bv); if (b <= a) { b = addDays(b, 1); rolled = true; } }
     if (a >= now) return err('未来の時間は記録できません');
+    if (rolled && b > now) return err('終了が開始より前になっています');
     b = Math.min(b, now);
     if (b - a < MIN) return err('1分以上の記録にしてください');
     e = { ...(old || {}), id: id || uid(), subjectId: sub, start: a, end: b };
@@ -1059,7 +1120,9 @@ const ACT = {
   mode: el => { lineMode = el.dataset.m; lineScrolled = false; window.scrollTo(0, 0); render(); },
   toggle: el => toggleSubject(el.dataset.id),
   stop: () => {
-    settle(); const f = stopRunning(); vibrate();
+    const before = running(); settle();
+    if (before && running() !== before) { save(); render(); return; } // ちょうど休憩が終わって切り替わった直後は止めない
+    const f = stopRunning(); vibrate();
     // ポモドーロの休憩を早めに切り上げたら、そのまま作業に戻る
     if (f && f.subjectId === BREAK_ID && f.pomoResume && S.pomo.on && subjAlive(f.pomoResume)) {
       const now = Date.now();
@@ -1088,7 +1151,7 @@ const ACT = {
     closeSheet(); render();
   },
   edit: el => { const e = S.entries.find(x => x.id === el.dataset.id); if (e) entrySheet(e); },
-  fill: el => entrySheet(null, Math.floor(+el.dataset.a / MIN) * MIN, Math.floor(+el.dataset.b / MIN) * MIN),
+  fill: el => entrySheet(null, Math.ceil(+el.dataset.a / MIN) * MIN, Math.floor(+el.dataset.b / MIN) * MIN),
   manual: () => {
     const isT = viewDay === today(), now = Date.now();
     const b = isT ? Math.floor(now / MIN) * MIN : viewDay + 10 * HOUR, a = Math.max(viewDay, b - 30 * MIN);
@@ -1100,7 +1163,7 @@ const ACT = {
     closeSheet(); render();
   },
   day: el => { const n = addDays(viewDay, +el.dataset.d); if (n > today()) return; viewDay = n; lineScrolled = false; render(); },
-  week: el => { const n = addDays(weekStart(viewDay), 7 * +el.dataset.d); if (n > today()) return; viewDay = n; render(); },
+  week: el => { const n = addDays(weekStart(viewDay), 7 * +el.dataset.d); if (n > today()) return; viewDay = n === weekStart(today()) ? today() : n; render(); },
   openDay: el => { viewDay = +el.dataset.day; lineMode = 'day'; lineScrolled = false; window.scrollTo(0, 0); render(); },
   goToday: () => { viewDay = today(); lineScrolled = false; render(); },
   copy: el => el.dataset.k ? copySheet(el.dataset.k, +el.dataset.v) : copySheet(),
@@ -1109,8 +1172,9 @@ const ACT = {
   // <a> のリンク移動はそのまま行わせ、その前にコピーだけ済ませる（ポップアップ扱いされないように同期で開始）
   copyOpen: el => {
     const text = el.dataset.src === 'plan' ? buildPlanPrompt() : $('#cText').textContent;
-    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).catch(() => copySync(text)); else copySync(text);
-    toast('コピーしました。AI の入力欄に貼り付けてください');
+    const ok = copySync(text);
+    if (!ok && navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).catch(() => { });
+    toast(ok ? 'コピーしました。AIに貼り付けてください' : 'コピーできていないかも。戻って「コピー」を押してください');
   },
   close: () => closeSheet(),
   resetPrompt: () => { S.prompt = DEFAULT_PROMPT; S.promptWeek = DEFAULT_PROMPT_WEEK; save(); render(); toast('初期の文に戻しました'); },
@@ -1123,7 +1187,7 @@ const ACT = {
   snoozeBackup: () => { S.backupSnooze = Date.now() + 3 * DAYMS; save(); render(); toast('3日後にまたお知らせします'); },
   export: async () => {
     const name = `daylog-backup-${isoDate(today())}.json`;
-    const json = JSON.stringify(S, null, 1);
+    const json = JSON.stringify({ ...S, exportedAt: Date.now() }, null, 1);
     const done = () => { S.lastBackup = Date.now(); S.backupSnooze = 0; save(); render(); toast('書き出しました'); };
     // スマホ（特にiPhoneのホーム画面アプリ）はダウンロードが効かないことがあるので、共有シートを優先
     try {
@@ -1138,13 +1202,20 @@ const ACT = {
   import: () => {
     const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'application/json,.json';
     inp.onchange = async () => {
+      let d;
       try {
-        const d = JSON.parse(await inp.files[0].text());
-        if (!Array.isArray(d.subjects) || !Array.isArray(d.entries)) throw 0;
-        if (!confirm(`記録 ${d.entries.length} 件を読み込みます。今の記録は置き換えられます。よろしいですか？`)) return;
-        undoable('読み込みました', () => { S = sanitize(d); save(); });
-        render();
-      } catch (e) { toast('読み込めないファイルです'); }
+        d = JSON.parse(await inp.files[0].text());
+        if (!d || !Array.isArray(d.subjects) || !Array.isArray(d.entries)) throw 0;
+      } catch (e) { toast('読み込めないファイルです'); return; }
+      if (!confirm(`記録 ${d.entries.length} 件を読み込みます。今の記録は置き換えられます。よろしいですか？`)) return;
+      // 書き出した時点で記録中だったものは、書き出した時刻で終わったことにする（読み込み後に何日分も伸びないように）
+      d.entries.forEach(e => { if (e && e.end == null) e.end = Number.isFinite(d.exportedAt) && d.exportedAt > e.start ? d.exportedAt : e.start + MIN; });
+      delete d.exportedAt;
+      const next = Object.assign(sanitize(d), { lastBackup: Date.now(), backupSnooze: 0 }); // バックアップから戻した直後にお知らせを出さない
+      // 容量オーバーで保存できないなら、画面だけ読み込んだように見せない
+      try { localStorage.setItem(KEY, JSON.stringify(next)); } catch (e) { toast('容量が足りず読み込めませんでした'); return; }
+      undoable('読み込みました', () => { S = next; save(); });
+      render();
     };
     inp.click();
   },
@@ -1161,13 +1232,17 @@ const ACT = {
   saveFinal: () => {
     S.goal.text = $('#fText').value.trim().slice(0, 100);
     const v = $('#fDate').value;
-    if (v) { const [y, m, d] = v.split('-').map(Number); S.goal.deadline = new Date(y, m - 1, d).getTime(); }
+    // 空欄なら期限なし。年は2000〜2100年だけ受け付ける（0026年→1926年 のような変換を防ぐ）
+    const [y, m, d] = v ? v.split('-').map(Number) : [];
+    if (v && !(y >= 2000 && y <= 2100)) return toast('期限の年を確認してください');
+    S.goal.deadline = v ? new Date(y, m - 1, d).getTime() : null;
     save(); closeSheet(); render(); toast('最終ゴールを保存しました');
   },
   clearDeadline: () => { S.goal.deadline = null; save(); closeSheet(); render(); },
   taskAdd: el => {
     const inp = $('#newTask'), text = inp.value.trim().slice(0, 100); if (!text) { inp.focus(); return; }
     const sid = $('#newTaskSub').value;
+    if (plan(el.dataset.k).tasks.length >= 100) return toast('タスクは1つの期間に100件までです');
     plan(el.dataset.k, true).tasks.push({ id: uid(), text, done: false, ...(sid ? { subjectId: sid } : {}) });
     S.lastTaskSub = sid || null;
     save(); render();
@@ -1186,7 +1261,13 @@ const ACT = {
     save(); closeSheet(); render();
   },
   taskDel: el => {
-    undoable('タスクを削除しました', () => { const p = S.plans[el.dataset.k]; if (p) p.tasks = p.tasks.filter(t => t.id !== el.dataset.id); save(); });
+    undoable('タスクを削除しました', () => {
+      const p = S.plans[el.dataset.k], t = findTask(el.dataset.k, el.dataset.id);
+      // 繰り越したコピーを消したら、元のタスクの「繰り越し済み」を外して、また扱えるようにする
+      const src = t && t.from && S.plans[t.from] && S.plans[t.from].tasks.find(x => x.carried && x.text === t.text);
+      if (src) delete src.carried;
+      if (p) p.tasks = p.tasks.filter(x => x.id !== el.dataset.id); save();
+    });
     closeSheet(); render();
   },
   taskStart: el => {
@@ -1195,14 +1276,25 @@ const ACT = {
     const r = running();
     if (!(r && r.subjectId === t.subjectId && !r.plannedEnd)) toggleSubject(t.subjectId);
     const r2 = running(); if (r2 && r2.subjectId === t.subjectId && !r2.note) r2.note = t.text.slice(0, 100);
-    save(); render(); toast(`▶ ${subj(t.subjectId).name}：${t.text}`);
+    save(); render();
+    // 前の科目に「メモを書く」の案内が出ているときは消さない
+    if (!$('#snack').classList.contains('show')) toast(`▶ ${subj(t.subjectId).name}：${t.text}`);
   },
   carry: el => {
-    const lv = el.dataset.lv, ps = +el.dataset.ps, c = carryCandidates(lv, ps), p = plan(pKey(lv, ps), true);
-    undoable(`${c.length}件を繰り越しました`, () => {
-      c.forEach(t => { p.tasks.push({ id: uid(), text: t.text, done: false, ...(t.subjectId ? { subjectId: t.subjectId } : {}) }); t.carried = true; });
+    const lv = el.dataset.lv, ps = +el.dataset.ps, src = carrySource(lv, ps);
+    if (!src) { render(); return; } // 日付が変わったあとの古いボタンなど
+    const p = plan(pKey(lv, ps), true);
+    let n = 0;
+    undoable('繰り越しました', () => {
+      src.tasks.forEach(t => {
+        // 同じタスクがすでにあれば増やさない。100件を超える分は元の期間に残す
+        if (p.tasks.some(x => x.text === t.text)) { t.carried = true; return; }
+        if (p.tasks.length >= 100) return;
+        p.tasks.push({ id: uid(), text: t.text, done: false, from: src.key, ...(t.subjectId ? { subjectId: t.subjectId } : {}) }); t.carried = true; n++;
+      });
       S.carryDone[pKey(lv, ps)] = true; save();
     });
+    $('#snack span').textContent = `${n}件を繰り越しました`;
     render();
   },
   carrySkip: el => { S.carryDone[pKey(el.dataset.lv, +el.dataset.ps)] = true; save(); render(); },
@@ -1266,7 +1358,7 @@ const ACT = {
       err(e && e.status === 401 ? 'トークンが正しくありません' : e && e.status === 403 ? 'このトークンには gist の権限がありません' : '接続できませんでした（通信を確認してください）');
     }
   },
-  syncNow: async () => { try { const r = await syncPush(); toast(r === 'conflict' ? 'ほかの端末の更新があります。上のお知らせから選んでください' : '保存しました ☁'); } catch (e) { syncFail(e); toast('保存できませんでした'); } },
+  syncNow: async () => { try { const r = await syncPush(); toast(r === 'conflict' ? 'ほかの端末の更新があります。上のお知らせから選んでください' : r === 'busy' ? '同期中です。少しあとで自動で保存します' : r === 'empty' ? '記録がないので保存しませんでした' : '保存しました ☁'); } catch (e) { syncFail(e); toast('保存できませんでした'); } },
   syncPull: async () => {
     if (!confirm('クラウドの記録をこの端末に読み込みます。この端末の記録は置き換えられます。よろしいですか？（直後なら元に戻せます）')) return;
     try { await syncPull(); } catch (e) { syncFail(e); toast('読み込めませんでした'); }
@@ -1312,7 +1404,7 @@ let audioCtx = null;
 function unlockAudio() {
   try {
     if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === 'suspended') audioCtx.resume();
+    if (audioCtx.state !== 'running') audioCtx.resume().catch(() => { });
   } catch (e) { }
 }
 function chime() {
@@ -1332,11 +1424,15 @@ document.addEventListener('pointerdown', () => { pressing = true; clearTimeout(p
 ['pointerup', 'pointercancel'].forEach(t => document.addEventListener(t, () => { clearTimeout(pressT); pressT = setTimeout(() => { pressing = false; }, 400); }, true));
 setInterval(() => {
   if (settle()) {
-    const ev = pomoEvent; render();
+    const ev = pomoEvent; bgRender();
     toast(ev === 'short' || ev === 'long' ? `🍅 おつかれさま！${S.pomo[ev]}分休憩` : ev === 'work' ? '🍅 休憩終了。作業を再開しました' : '休憩終了！');
     chime(); vibrate([200, 100, 200]); return;
   }
-  if (today() !== lastDay) { if (viewDay === lastDay) viewDay = today(); lastDay = today(); render(); return; }
+  if (today() !== lastDay) {
+    if (viewDay === lastDay) viewDay = today();
+    if (goalPs === pStart(goalLv, lastDay)) goalPs = pStart(goalLv, today()); // 目標タブも「今日／今週…」を追いかける
+    lastDay = today(); bgRender(); return;
+  }
   const r = running(), el = $('#tick');
   if (view === 'home' && el) {
     const end = r && (r.plannedEnd || r.pomoEnd);
@@ -1353,10 +1449,16 @@ setInterval(() => {
   }
 }, 1000);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) { settle(); if (!sheetOpen()) render(); syncCheck(); }
+  if (!document.hidden) {
+    if (settle() && pomoEvent) toast(pomoEvent === 'short' || pomoEvent === 'long' ? `🍅 ${S.pomo[pomoEvent]}分休憩に入りました` : pomoEvent === 'work' ? '🍅 作業を再開しました' : '休憩が終わりました');
+    if (!sheetOpen()) bgRender(); syncCheck();
+  }
   else if (syncT) { clearTimeout(syncT); syncT = null; syncPush().catch(() => { }); } // 閉じる前に保存しておく
 });
-window.addEventListener('storage', e => { if (e.key === KEY) { S = load(); render(); } });
+window.addEventListener('storage', e => { if (e.key === KEY) { S = load(); bgRender(); } });
+// iPhoneは裏から戻ると音が止まっていることがあるので、タップのたびに音を起こし直す
+document.addEventListener('touchend', () => { if (audioCtx && audioCtx.state !== 'running') audioCtx.resume().catch(() => { }); }, true);
+document.addEventListener('click', () => { if (!audioCtx && running()) unlockAudio(); }, true);
 
 settle();
 render();
