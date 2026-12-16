@@ -40,14 +40,14 @@ const DEFAULT_PROMPT =
 `以下は私の1日（0:00〜24:00）の時間の使い方の記録です。「空白」は何も記録していない時間です。「：」のあとは、そのとき何をしたかのメモです。
 この記録をもとに、次の3点をフィードバックしてください。
 1. 良かった点
-2. 改善点（特に空白時間・休憩の取り方・睡眠・集中が続いた時間帯）
-3. 今日の具体的な時間割の提案`;
+2. 改善点（特に空白時間・休憩の取り方・睡眠・集中が続いた時間帯、目標やタスクに対して足りなかったこと）
+3. 最終ゴールに近づくための、今日の具体的な時間割の提案`;
 const DEFAULT_PROMPT_WEEK =
 `以下は私の1週間の時間の使い方の記録です。「空白」は何も記録していない時間です。「：」のあとは、そのとき何をしたかのメモです。
 この記録をもとに、次の3点をフィードバックしてください。
 1. この1週間の傾向（よくできた日とそうでない日の違い、睡眠との関係など）
-2. 目標に対しての達成度と、足りなかった原因
-3. 来週の具体的な改善プラン`;
+2. 目標・タスクに対しての達成度と、足りなかった原因
+3. 最終ゴールから逆算した、来週の具体的な改善プラン`;
 
 /* ---------- utils ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -69,6 +69,37 @@ function isoDate(ds) { const d = new Date(ds); return `${d.getFullYear()}-${pad(
 function today() { return dayStart(Date.now()); }
 function vibrate(p = 12) { try { navigator.vibrate && navigator.vibrate(p); } catch (e) { } }
 const isSys = id => SYS.some(x => x.id === id);
+const okKey = k => /^(y\d{4}|m\d{4}-\d{2}|[wd]\d{4}-\d{2}-\d{2})$/.test(k);
+
+/* ---------- 期間（1年・1か月・1週間・1日。カレンダー通り） ---------- */
+const LV = { y: '1年', m: '1か月', w: '1週間', d: '1日' };
+const LV_NOW = { y: '今年', m: '今月', w: '今週', d: '今日' };
+const LV_PREV = { y: '去年', m: '先月', w: '先週', d: '昨日' };
+function pStart(lv, t) {
+  const d = new Date(dayStart(t));
+  if (lv === 'y') return new Date(d.getFullYear(), 0, 1).getTime();
+  if (lv === 'm') return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
+  if (lv === 'w') return weekStart(t);
+  return d.getTime();
+}
+function pAdd(lv, ps, n) {
+  const d = new Date(ps);
+  if (lv === 'y') d.setFullYear(d.getFullYear() + n);
+  else if (lv === 'm') d.setMonth(d.getMonth() + n);
+  else d.setDate(d.getDate() + (lv === 'w' ? 7 : 1) * n);
+  return d.getTime();
+}
+function pKey(lv, ps) {
+  const d = new Date(ps);
+  return lv === 'y' ? 'y' + d.getFullYear() : lv === 'm' ? `m${d.getFullYear()}-${pad(d.getMonth() + 1)}` : lv + isoDate(ps);
+}
+function pLabel(lv, ps) {
+  const d = new Date(ps);
+  if (lv === 'y') return `${d.getFullYear()}年`;
+  if (lv === 'm') return `${d.getFullYear()}年${d.getMonth() + 1}月`;
+  if (lv === 'w') return `${md(ps)}〜${md(addDays(ps, 6))}`;
+  return dateLabel(ps);
+}
 
 /* ---------- state ---------- */
 function fresh() {
@@ -76,6 +107,7 @@ function fresh() {
     v: 2, subjects: SYS.map(x => ({ ...x })), entries: [], prompt: DEFAULT_PROMPT, promptWeek: DEFAULT_PROMPT_WEEK,
     video: { 5: 0, 10: 0, 15: 0 }, lastSubject: null, lastBackup: null, backupSnooze: 0,
     pomo: { on: false, work: 25, short: 5, long: 15, every: 4 },
+    goal: { text: '', deadline: null }, plans: {}, carryDone: {},
   };
 }
 /* 壊れた／書き換えられたデータで画面が落ちないように整える */
@@ -109,11 +141,27 @@ function sanitize(d) {
   s.video = {};
   for (const m of [5, 10, 15]) s.video[m] = Number.isInteger(v[m]) && v[m] >= -1 && v[m] < VIDEOS[m].length ? v[m] : 0;
   if (!okId(s.lastSubject) || isSys(s.lastSubject)) s.lastSubject = null;
+  if (!okId(s.lastTaskSub)) s.lastTaskSub = null;
   if (!Number.isFinite(s.lastBackup)) s.lastBackup = null;
   if (!Number.isFinite(s.backupSnooze)) s.backupSnooze = 0;
   const p = s.pomo && typeof s.pomo === 'object' ? s.pomo : {};
   const pick = (k, d) => POMO_OPTS[k].includes(+p[k]) ? +p[k] : d;
   s.pomo = { on: p.on === true, work: pick('work', 25), short: pick('short', 5), long: pick('long', 15), every: pick('every', 4) };
+  const g = s.goal && typeof s.goal === 'object' ? s.goal : {};
+  s.goal = { text: typeof g.text === 'string' ? g.text.slice(0, 200) : '', deadline: Number.isFinite(g.deadline) ? g.deadline : null };
+  const plans = {};
+  if (s.plans && typeof s.plans === 'object') for (const [k, pl] of Object.entries(s.plans)) {
+    if (!okKey(k) || !pl || typeof pl !== 'object') continue;
+    plans[k] = {
+      goal: typeof pl.goal === 'string' ? pl.goal.slice(0, 200) : '',
+      tasks: (Array.isArray(pl.tasks) ? pl.tasks : []).filter(t => t && okId(t.id) && typeof t.text === 'string' && t.text.trim()).slice(0, 100)
+        .map(t => ({ id: t.id, text: t.text.trim().slice(0, 200), done: t.done === true, ...(okId(t.subjectId) ? { subjectId: t.subjectId } : {}), ...(t.carried === true ? { carried: true } : {}) })),
+    };
+  }
+  s.plans = plans;
+  const cd = {};
+  if (s.carryDone && typeof s.carryDone === 'object') for (const k of Object.keys(s.carryDone)) if (okKey(k)) cd[k] = true;
+  s.carryDone = cd;
   delete s.savedAt;
   return s;
 }
@@ -298,6 +346,23 @@ function goalText(id, ms, days = 1) {
   const g = (subj(id).goal || 0) * days * MIN;
   return g ? `（目標 ${dur(g)}・${Math.round(ms / g * 100)}%）` : '';
 }
+/* AI用コピーに入れる目標とタスク（kind: 'd' = その日 / 'w' = その週） */
+function taskLine(t) { const s = subjOf(t); return `${t.done ? '✓' : '□'} ${t.text}${s ? `［${s.name}］` : ''}${t.carried ? '（次へ繰り越し）' : ''}`; }
+function planText(ds, kind) {
+  const L = [];
+  if (S.goal.text) L.push(`最終ゴール：${S.goal.text}${S.goal.deadline ? `（期限 ${isoDate(S.goal.deadline)}・${leftText()}）` : ''}`);
+  const ups = kind === 'w' ? ['y', 'm', 'w'] : ['y', 'm', 'w', 'd'];
+  for (const lv of ups) { const g = plan(pKey(lv, pStart(lv, ds))).goal; if (g) L.push(`${LV[lv]}の目標：${g}`); }
+  const sec = [];
+  if (L.length) sec.push(`■ 目標\n${L.join('\n')}`);
+  const own = plan(pKey(kind, pStart(kind, ds))).tasks;
+  if (own.length) sec.push(`■ ${kind === 'w' ? 'この週' : 'この日'}のタスク（${own.filter(t => t.done).length}/${own.length} 完了）\n${own.map(taskLine).join('\n')}`);
+  if (kind === 'w') {
+    const days = weekDays(ds).filter(d => d <= today()).map(d => { const ts = plan(pKey('d', d)).tasks; return ts.length ? `【${md(d)}】${ts.filter(t => t.done).length}/${ts.length} 完了\n${ts.map(taskLine).join('\n')}` : ''; }).filter(Boolean);
+    if (days.length) sec.push(`■ 毎日のタスク\n${days.join('\n')}`);
+  }
+  return sec.length ? '\n\n' + sec.join('\n\n') : '';
+}
 function buildCopy(ds) {
   const isToday = ds === today();
   const lines = dayLines(ds);
@@ -305,7 +370,7 @@ function buildCopy(ds) {
   const sum = t.list.map(([id, ms]) => `${subj(id).name}：${dur(ms)}${goalText(id, ms)}`);
   sum.push(`空白：${dur(t.blank)}`);
   const head = `■ ${isoDate(ds)}(${WD[new Date(ds).getDay()]}) の記録${isToday ? `（${hm(Date.now())} 時点）` : ''}`;
-  return `${S.prompt.trim()}\n\n${head}\n${lines.length ? lines.join('\n') : '（記録なし）'}\n\n■ 合計\n${sum.join('\n')}\n勉強など（休憩・睡眠以外）：${dur(studyTime(t.list))} ／ 空白：${dur(t.blank)}`;
+  return `${S.prompt.trim()}\n\n${head}\n${lines.length ? lines.join('\n') : '（記録なし）'}\n\n■ 合計\n${sum.join('\n')}\n勉強など（休憩・睡眠以外）：${dur(studyTime(t.list))} ／ 空白：${dur(t.blank)}${planText(ds, 'd')}`;
 }
 function buildWeekCopy(ws) {
   const t = weekTotals(ws);
@@ -313,7 +378,7 @@ function buildWeekCopy(ws) {
   const body = days.map(d => { const l = dayLines(d); return `【${md(d)}】\n${l.length ? l.join('\n') : '（記録なし）'}`; }).join('\n\n');
   const sum = t.list.map(([id, ms]) => `${subj(id).name}：${dur(ms)}（1日平均 ${dur(ms / Math.max(1, t.n))}）${goalText(id, ms, t.n)}`);
   sum.push(`空白：${dur(t.blank)}`);
-  return `${S.promptWeek.trim()}\n\n■ ${isoDate(ws)}〜${isoDate(addDays(ws, 6))} の記録（${t.n}日分）\n\n${body}\n\n■ 1週間の合計\n${sum.join('\n')}\n勉強など（休憩・睡眠以外）：${dur(studyTime(t.list))}`;
+  return `${S.promptWeek.trim()}\n\n■ ${isoDate(ws)}〜${isoDate(addDays(ws, 6))} の記録（${t.n}日分）\n\n${body}\n\n■ 1週間の合計\n${sum.join('\n')}\n勉強など（休憩・睡眠以外）：${dur(studyTime(t.list))}${planText(ws, 'w')}`;
 }
 function copySync(text) {
   const ta = document.createElement('textarea'); ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.opacity = '0'; ta.style.fontSize = '16px';
@@ -332,6 +397,7 @@ function render() {
   if (view === 'home') renderHome();
   if (view === 'line') lineMode === 'week' ? renderWeek() : renderLine();
   if (view === 'set') renderSet();
+  if (view === 'goal') renderGoal();
 }
 
 function nowCardHTML() {
@@ -432,6 +498,7 @@ function renderHome() {
       <div class="row2"><button class="btn go" data-act="syncPull">読み込む</button><button class="btn ghost" data-act="syncForce">この端末で上書き</button></div></div>` : ''}
     ${nowCardHTML()}
     ${stripHTML(t)}
+    ${goalCardHTML()}
     <h2>科目 <small>タップで開始 / もう一度で停止</small></h2>
     <button class="pomo-toggle ${S.pomo.on ? 'on' : ''}" data-act="pomoToggle" aria-pressed="${S.pomo.on}">
       <span>🍅 ポモドーロ <b>${S.pomo.on ? 'ON' : 'OFF'}</b></span><small>${S.pomo.work}分集中 → ${S.pomo.short}分休憩</small></button>
@@ -671,6 +738,180 @@ function syncSectionHTML() {
     <p class="note">トークンはこの端末の中だけに保存され、バックアップファイルには入りません。別の端末で更新されたときは、上書きせずにお知らせします。</p>`;
 }
 
+/* ---------- 目標とタスク ---------- */
+let goalLv = 'd', goalPs = today();
+function plan(key, create) {
+  if (S.plans[key]) return S.plans[key];
+  const p = { goal: '', tasks: [] };
+  if (create) S.plans[key] = p;
+  return p;
+}
+function findTask(key, id) { return (S.plans[key] ? S.plans[key].tasks : []).find(t => t.id === id); }
+function daysLeft() { return S.goal.deadline ? Math.round((S.goal.deadline - today()) / DAYMS) : null; }
+function leftText() {
+  const n = daysLeft(); if (n == null) return '';
+  return n > 0 ? `あと${n}日` : n === 0 ? '今日が期限' : `期限を${-n}日過ぎました`;
+}
+const subjOf = t => t.subjectId && S.subjects.some(s => s.id === t.subjectId) ? subj(t.subjectId) : null;
+function taskRow(t, key) {
+  const s = subjOf(t);
+  return `<div class="task ${t.done ? 'done' : ''} ${t.carried ? 'carried' : ''}">
+    <button class="chk" data-act="taskToggle" data-k="${key}" data-id="${t.id}" aria-pressed="${t.done}" aria-label="完了" ${t.carried ? 'disabled' : ''}>${t.done ? '✓' : ''}</button>
+    <button class="ttext" data-act="taskEdit" data-k="${key}" data-id="${t.id}"><span>${esc(t.text)}</span>${s ? ` <span class="tsub" style="--c:${s.color}"><span class="dot"></span>${esc(s.name)}</span>` : ''}${t.carried ? ' <small>→ 繰り越し済み</small>' : ''}</button>
+    ${s && !s.deleted && !t.done && !t.carried ? `<button class="tplay" data-act="taskStart" data-k="${key}" data-id="${t.id}" aria-label="タイマー開始" style="--c:${s.color}">▶</button>` : ''}
+  </div>`;
+}
+/* 前の期間の未完了タスク（今の期間を見ているときだけ繰り越しを提案） */
+function carryCandidates(lv, ps) {
+  const key = pKey(lv, ps);
+  if (ps !== pStart(lv, today()) || S.carryDone[key]) return [];
+  const prev = S.plans[pKey(lv, pAdd(lv, ps, -1))];
+  return prev ? prev.tasks.filter(t => !t.done && !t.carried) : [];
+}
+function carryHTML(lv, ps) {
+  const c = carryCandidates(lv, ps); if (!c.length) return '';
+  return `<div class="banner"><div>↪ ${LV_PREV[lv]}の未完了が${c.length}件あります：${c.slice(0, 3).map(t => esc(t.text)).join('、')}${c.length > 3 ? ' ほか' : ''}</div>
+    <div class="row2"><button class="btn go" data-act="carry" data-lv="${lv}" data-ps="${ps}">${LV_NOW[lv]}に繰り越す</button><button class="btn ghost" data-act="carrySkip" data-lv="${lv}" data-ps="${ps}">しない</button></div></div>`;
+}
+function goalCardHTML() {
+  const key = pKey('d', today()), p = plan(key), done = p.tasks.filter(t => t.done).length;
+  const head = S.goal.text
+    ? `<button class="g-final" data-act="goalTab" data-lv="d"><span>🎯 ${esc(S.goal.text)}</span>${S.goal.deadline ? `<b>${leftText()}</b>` : ''}</button>`
+    : `<button class="g-final empty" data-act="editFinal">🎯 最終ゴールを設定する</button>`;
+  return `<div class="goalcard">${head}
+    ${carryHTML('d', today())}
+    ${p.goal ? `<div class="g-sub">今日の目標：${esc(p.goal)}</div>` : ''}
+    ${p.tasks.length ? `<div class="g-prog">今日のタスク ${done}/${p.tasks.length}</div>${p.tasks.map(t => taskRow(t, key)).join('')}` : ''}
+    <button class="linkbtn" data-act="goalTab" data-lv="d">＋ 今日の目標・タスクを書く</button>
+  </div>`;
+}
+function renderGoal() {
+  const lv = goalLv, ps = goalPs, key = pKey(lv, ps), p = plan(key), isNow = ps === pStart(lv, today());
+  const done = p.tasks.filter(t => t.done).length;
+  const upper = { y: [], m: ['y'], w: ['y', 'm'], d: ['m', 'w'] }[lv]
+    .map(u => { const g = plan(pKey(u, pStart(u, ps))).goal; return g ? `<div class="g-ctx"><span>${LV[u]}</span>${esc(g)}</div>` : ''; }).join('');
+  const subs = userSubjects();
+  const lastSub = S.lastTaskSub && subs.some(s => s.id === S.lastTaskSub) ? S.lastTaskSub : '';
+  $('#v-goal').innerHTML = `
+    <header class="top"><div><h1>目標</h1></div><button class="pill" data-act="aiPlan">🤖 AIで計画を作る</button></header>
+    <button class="finalcard" data-act="editFinal">
+      <span class="lbl">🎯 最終ゴール</span>
+      <b>${S.goal.text ? esc(S.goal.text) : 'タップして設定'}</b>
+      ${S.goal.deadline ? `<span class="dl">期限 ${isoDate(S.goal.deadline)} ・ <em>${leftText()}</em></span>` : '<span class="dl">期限：未設定</span>'}
+    </button>
+    <div class="seg" style="margin-top:14px">${Object.keys(LV).map(k => `<button class="${k === lv ? 'on' : ''}" data-act="goalLv" data-lv="${k}">${LV[k]}</button>`).join('')}</div>
+    <div class="daynav">
+      <button class="arrow" data-act="goalNav" data-d="-1" aria-label="前へ">‹</button>
+      <div class="d"><b>${pLabel(lv, ps)}</b><small>${isNow ? LV_NOW[lv] : `<button data-act="goalNow" class="linkbtn" style="padding:0">${LV_NOW[lv]}に戻る</button>`}</small></div>
+      <button class="arrow" data-act="goalNav" data-d="1" aria-label="次へ">›</button>
+    </div>
+    ${upper}
+    ${carryHTML(lv, ps)}
+    <label class="field"><span>${isNow ? LV_NOW[lv] : 'この期間'}の目標</span><input class="input" id="pGoal" data-k="${key}" maxlength="100" placeholder="${{ y: '例：英検2級に合格する', m: '例：単語帳を1周する', w: '例：数学の二次関数を終わらせる', d: '例：問題集を15ページ進める' }[lv]}" value="${esc(p.goal)}"></label>
+    <h2>やること <small>${p.tasks.length ? `${done}/${p.tasks.length} 完了` : 'まだありません'}</small></h2>
+    ${p.tasks.length ? `<div class="tasks">${p.tasks.map(t => taskRow(t, key)).join('')}</div>` : ''}
+    <div class="addtask">
+      <input class="input" id="newTask" maxlength="100" placeholder="やることを入力" enterkeyhint="done">
+      <div class="row2"><select class="sel" id="newTaskSub"><option value="">科目なし</option>${subs.map(s => `<option value="${s.id}" ${s.id === lastSub ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>
+      <button class="btn go" data-act="taskAdd" data-k="${key}">追加</button></div>
+    </div>
+    <p class="note">✓ をタップで完了、文字をタップで編集・削除。科目つきのタスクは ▶ でそのままタイマーを開始できます（記録のメモにタスク名が入ります）。</p>
+  `;
+  $('#pGoal').addEventListener('input', e => { plan(key, true).goal = e.target.value.trim().slice(0, 100); save(); });
+  $('#newTask').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); ACT.taskAdd({ dataset: { k: key } }); } });
+}
+function finalSheet() {
+  openSheet(`${sheetTitle('🎯 最終ゴール')}
+    <label class="field"><span>ゴール</span><input class="input" id="fText" maxlength="100" placeholder="例：〇〇大学に合格する" value="${esc(S.goal.text)}"></label>
+    <label class="field"><span>期限（任意）</span><input class="input" type="date" id="fDate" value="${S.goal.deadline ? isoDate(S.goal.deadline) : ''}"></label>
+    <div class="row2">${S.goal.deadline ? '<button class="btn ghost" data-act="clearDeadline">期限を消す</button>' : ''}<button class="btn go" data-act="saveFinal">保存</button></div>`);
+}
+function taskSheet(key, id) {
+  const t = findTask(key, id); if (!t) return;
+  openSheet(`${sheetTitle('タスクを編集')}
+    <label class="field"><span>やること</span><input class="input" id="tText" maxlength="100" value="${esc(t.text)}"></label>
+    <label class="field"><span>科目</span><select class="input" id="tSub"><option value="">科目なし</option>${userSubjects().map(s => `<option value="${s.id}" ${s.id === t.subjectId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
+    <div class="row2"><button class="btn ghost danger-t" data-act="taskDel" data-k="${key}" data-id="${id}">削除</button><button class="btn go" data-act="taskSave" data-k="${key}" data-id="${id}">保存</button></div>`);
+}
+/* AI に計画を作ってもらう依頼文 */
+function buildPlanPrompt() {
+  const t = today(), y = new Date(t).getFullYear();
+  const subs = userSubjects().map(s => s.name);
+  const cur = ['y', 'm', 'w', 'd'].map(lv => { const g = plan(pKey(lv, pStart(lv, t))).goal; return g ? `・${LV_NOW[lv]}の目標：${g}` : ''; }).filter(Boolean);
+  return `あなたは学習計画のコーチです。次の最終ゴールに向けて、具体的な計画を立ててください。
+
+最終ゴール：${S.goal.text || '（未設定）'}
+期限：${S.goal.deadline ? `${isoDate(S.goal.deadline)}（あと${daysLeft()}日）` : '未定'}
+今日：${isoDate(t)}(${WD[new Date(t).getDay()]})
+科目：${subs.length ? subs.join('、') : '（未登録）'}
+${cur.length ? `今立てている目標：\n${cur.join('\n')}\n` : ''}
+次の形式だけで、コードブロックの中に出力してください。説明文は不要です。
+
+\`\`\`
+#年 ${y}
+目標: その年の目標を1文で
+- やること [科目名]
+#月 ${y}-${pad(new Date(t).getMonth() + 1)}
+目標: ...
+- ...
+#週 ${isoDate(weekStart(t))}
+目標: ...
+- ...
+#日 ${isoDate(t)}
+目標: ...
+- ...
+\`\`\`
+
+ルール：
+- #年：今年（期限が来年以降なら来年も）
+- #月：今月から3か月分
+- #週：今週と来週（日付はその週の月曜日）
+- #日：今日から7日分
+- やることは量や範囲がわかるように具体的に。科目に関係するものは末尾に [科目名] を付ける（科目名は上の一覧から選ぶ）
+- 1日のやることは3〜5個まで`;
+}
+function parsePlan(text) {
+  const out = [], subs = userSubjects();
+  let cur = null;
+  for (let line of String(text).split(/\r?\n/)) {
+    line = line.trim().replace(/^\*\*|\*\*$/g, '');
+    if (!line || line.startsWith('```')) continue;
+    let m = line.match(/^#+\s*(年|月|週|日)\s*[:：]?\s*(\d{4})(?:[-/年.](\d{1,2}))?(?:[-/月.](\d{1,2}))?/);
+    if (m) {
+      const lv = { 年: 'y', 月: 'm', 週: 'w', 日: 'd' }[m[1]], yy = +m[2];
+      if (yy < 2000 || yy > 2100) { cur = null; continue; }
+      const ps = pStart(lv, new Date(yy, m[3] ? +m[3] - 1 : 0, m[4] ? +m[4] : 1).getTime());
+      cur = { lv, ps, key: pKey(lv, ps), goal: '', tasks: [] }; out.push(cur); continue;
+    }
+    if (!cur) continue;
+    m = line.match(/^目標\s*[:：]\s*(.+)$/);
+    if (m) { cur.goal = m[1].trim().slice(0, 100); continue; }
+    m = line.match(/^(?:[-・*●□]|\d+[.)．])\s*(?:\[[ x]\]\s*)?(.+)$/);
+    if (m) {
+      let tx = m[1].trim(), sid;
+      const sm = tx.match(/\s*[\[［【](.+?)[\]］】]\s*$/);
+      if (sm) {
+        const nm = sm[1].trim();
+        const s = subs.find(x => x.name === nm) || subs.find(x => nm.includes(x.name) || x.name.includes(nm));
+        if (s) sid = s.id;
+        tx = tx.slice(0, sm.index).trim();
+      }
+      if (tx) cur.tasks.push({ text: tx.slice(0, 100), subjectId: sid });
+    }
+  }
+  return out.filter(p => p.goal || p.tasks.length);
+}
+function planSheet() {
+  openSheet(`${sheetTitle('🤖 AIで計画を作る')}
+    ${S.goal.text ? '' : '<div class="banner">先に最終ゴールを設定すると、AIがそれに合わせた計画を作れます。<div class="row2"><button class="btn go" data-act="editFinal">最終ゴールを設定</button></div></div>'}
+    <p class="note" style="margin-top:-6px">① 依頼文をコピーしてAIに貼る → ② AIの答えを<b>まるごと</b>コピー → ③ 下に貼り付けて「取り込む」。今年・3か月分・2週間分・7日分の目標とタスクがまとめて入ります（今ある目標は上書き、タスクは追加）。</p>
+    <div class="ai-row"><span>① 依頼文をコピーして開く</span>${AIS.map(a => `<a class="aibtn" href="${a.url}" target="_blank" rel="noopener" data-act="copyOpen" data-src="plan">${a.name}</a>`).join('')}</div>
+    <button class="linkbtn" data-act="planCopy">依頼文だけコピー</button>
+    <textarea class="prompt" id="planIn" placeholder="② AIの答えをここに貼り付け" style="min-height:160px"></textarea>
+    <div class="err" id="planErr"></div>
+    <button class="btn go" data-act="planImport" style="width:100%">③ 取り込む</button>`);
+}
+
 /* ---------- sheets ---------- */
 function openSheet(html) {
   const w = $('#sheet');
@@ -866,8 +1107,8 @@ const ACT = {
   copyPick: el => copySheet(el.dataset.k, +el.dataset.v),
   doCopy: async () => { const ok = await copyText($('#cText').textContent); toast(ok ? 'コピーしました。AI に貼り付けてください' : 'コピーできませんでした。長押しで選択してください'); if (ok) vibrate(); },
   // <a> のリンク移動はそのまま行わせ、その前にコピーだけ済ませる（ポップアップ扱いされないように同期で開始）
-  copyOpen: () => {
-    const text = $('#cText').textContent;
+  copyOpen: el => {
+    const text = el.dataset.src === 'plan' ? buildPlanPrompt() : $('#cText').textContent;
     if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).catch(() => copySync(text)); else copySync(text);
     toast('コピーしました。AI の入力欄に貼り付けてください');
   },
@@ -911,6 +1152,77 @@ const ACT = {
     if (!confirm('すべての記録と科目を消去します。よろしいですか？（直後なら「元に戻す」で戻せます）')) return;
     undoable('すべて消去しました', () => { S = fresh(); save(); });
     render();
+  },
+  goalTab: el => { view = 'goal'; goalLv = el.dataset.lv || 'd'; goalPs = pStart(goalLv, today()); closeSheet(); window.scrollTo(0, 0); render(); },
+  goalLv: el => { goalLv = el.dataset.lv; goalPs = pStart(goalLv, today()); render(); },
+  goalNav: el => { goalPs = pAdd(goalLv, goalPs, +el.dataset.d); render(); },
+  goalNow: () => { goalPs = pStart(goalLv, today()); render(); },
+  editFinal: () => finalSheet(),
+  saveFinal: () => {
+    S.goal.text = $('#fText').value.trim().slice(0, 100);
+    const v = $('#fDate').value;
+    if (v) { const [y, m, d] = v.split('-').map(Number); S.goal.deadline = new Date(y, m - 1, d).getTime(); }
+    save(); closeSheet(); render(); toast('最終ゴールを保存しました');
+  },
+  clearDeadline: () => { S.goal.deadline = null; save(); closeSheet(); render(); },
+  taskAdd: el => {
+    const inp = $('#newTask'), text = inp.value.trim().slice(0, 100); if (!text) { inp.focus(); return; }
+    const sid = $('#newTaskSub').value;
+    plan(el.dataset.k, true).tasks.push({ id: uid(), text, done: false, ...(sid ? { subjectId: sid } : {}) });
+    S.lastTaskSub = sid || null;
+    save(); render();
+    const n = $('#newTask'); if (n) n.focus(); // 続けて入力できるように
+  },
+  taskToggle: el => {
+    const t = findTask(el.dataset.k, el.dataset.id); if (!t) return;
+    t.done = !t.done; vibrate(); save(); render();
+    if (t.done) toast('✓ 完了！');
+  },
+  taskEdit: el => taskSheet(el.dataset.k, el.dataset.id),
+  taskSave: el => {
+    const t = findTask(el.dataset.k, el.dataset.id); if (!t) return;
+    const text = $('#tText').value.trim().slice(0, 100); if (!text) return;
+    t.text = text; const sid = $('#tSub').value; if (sid) t.subjectId = sid; else delete t.subjectId;
+    save(); closeSheet(); render();
+  },
+  taskDel: el => {
+    undoable('タスクを削除しました', () => { const p = S.plans[el.dataset.k]; if (p) p.tasks = p.tasks.filter(t => t.id !== el.dataset.id); save(); });
+    closeSheet(); render();
+  },
+  taskStart: el => {
+    const t = findTask(el.dataset.k, el.dataset.id); if (!t || !t.subjectId) return;
+    settle();
+    const r = running();
+    if (!(r && r.subjectId === t.subjectId && !r.plannedEnd)) toggleSubject(t.subjectId);
+    const r2 = running(); if (r2 && r2.subjectId === t.subjectId && !r2.note) r2.note = t.text.slice(0, 100);
+    save(); render(); toast(`▶ ${subj(t.subjectId).name}：${t.text}`);
+  },
+  carry: el => {
+    const lv = el.dataset.lv, ps = +el.dataset.ps, c = carryCandidates(lv, ps), p = plan(pKey(lv, ps), true);
+    undoable(`${c.length}件を繰り越しました`, () => {
+      c.forEach(t => { p.tasks.push({ id: uid(), text: t.text, done: false, ...(t.subjectId ? { subjectId: t.subjectId } : {}) }); t.carried = true; });
+      S.carryDone[pKey(lv, ps)] = true; save();
+    });
+    render();
+  },
+  carrySkip: el => { S.carryDone[pKey(el.dataset.lv, +el.dataset.ps)] = true; save(); render(); },
+  aiPlan: () => planSheet(),
+  planCopy: async () => { const ok = await copyText(buildPlanPrompt()); toast(ok ? '依頼文をコピーしました。AIに貼り付けてください' : 'コピーできませんでした'); },
+  planImport: () => {
+    const err = m => { $('#planErr').textContent = m; };
+    const parsed = parsePlan($('#planIn').value);
+    if (!parsed.length) return err('読み取れませんでした。AIの答えを「#年」「#月」などの行も含めて、まるごと貼り付けてください。');
+    const nT = parsed.reduce((a, p) => a + p.tasks.length, 0), nG = parsed.filter(p => p.goal).length;
+    if (!confirm(`目標 ${nG}件・タスク ${nT}件を取り込みます。よろしいですか？`)) return;
+    undoable('計画を取り込みました', () => {
+      for (const p of parsed) {
+        const pl = plan(p.key, true);
+        if (p.goal) pl.goal = p.goal;
+        for (const t of p.tasks) if (!pl.tasks.some(x => x.text === t.text) && pl.tasks.length < 100) pl.tasks.push({ id: uid(), text: t.text, done: false, ...(t.subjectId ? { subjectId: t.subjectId } : {}) });
+      }
+      save();
+    });
+    closeSheet(); view = 'goal'; goalLv = 'd'; goalPs = today(); render();
   },
   pomoToggle: () => {
     S.pomo.on = !S.pomo.on;
