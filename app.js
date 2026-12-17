@@ -124,7 +124,7 @@ function sanitize(d) {
   for (const sys of SYS) if (!s.subjects.some(x => x.id === sys.id)) s.subjects.push({ ...sys });
   // 2000年〜現在+1年の範囲だけ（極端な値だと日数ループで固まるため）
   const okT = t => Number.isFinite(t) && t > 946684800000 && t < Date.now() + 366 * DAYMS;
-  s.entries = d.entries.filter(e => e && okId(e.id) && okId(e.subjectId) && okT(e.start) && (e.end == null ? e.start <= Date.now() : okT(e.end) && e.end > e.start))
+  s.entries = d.entries.filter(e => e && okId(e.id) && okId(e.subjectId) && okT(e.start) && (e.end == null ? e.start <= Date.now() + 10 * MIN : okT(e.end) && e.end > e.start))
     .map(e => {
       const x = { ...e };
       if (x.end != null || !Number.isFinite(x.plannedEnd)) delete x.plannedEnd;
@@ -1048,7 +1048,12 @@ function saveEntry(id, base) {
   // 時刻を変えていなければ元の時刻（秒まで）をそのまま使う：隣の記録と数十秒重なる誤判定を防ぐ
   let a = old && av === hm(old.start) ? old.start : toT(av);
   // 日付をまたいだ記録で、翌日（前日）の時刻に直したときは日付も合わせる
-  if (old && a !== old.start) { if (a < old.start - 12 * HOUR) a = addDays(a, 1); else if (a > old.start + 12 * HOUR) a = addDays(a, -1); }
+  if (old && a !== old.start) {
+    // 日付をまたぐ記録だけ、翌日の同じ時刻の方が近ければそちらにする（同じ日の中で動かすときは日付を変えない）
+    if (dayStart((old.end ?? now) - 1) !== dayStart(old.start)) { const a2 = addDays(a, 1); if (Math.abs(a2 - old.start) < Math.abs(a - old.start)) a = a2; }
+    // 記録中で 0:10 開始を前日 23:50 に直すようなとき
+    if (live && a > now && addDays(a, -1) >= old.start - 12 * HOUR) a = addDays(a, -1);
+  }
   let e;
   if (live) {
     if (a > now) return err('開始は現在より前にしてください');
@@ -1062,7 +1067,9 @@ function saveEntry(id, base) {
     if (old && old.end != null && bv === hm(old.end) && old.end > a) b = old.end; // 24時間以上の記録も縮めない
     else { b = toT(bv); if (b <= a) { b = addDays(b, 1); rolled = true; } }
     if (a >= now) return err('未来の時間は記録できません');
-    if (rolled && b > now) return err('終了が開始より前になっています');
+    // 翌日扱いにした終了が「明日」になるなら打ち間違い（今日の0時またぎで今より少し先なら、今まで）
+    // 日付をまたいでいなかった記録を直して終了が開始より前になったときも、打ち間違いとみなす
+    if (rolled && (dayStart(b) > today() || (old && old.end != null && dayStart(old.end - 1) === dayStart(old.start)))) return err('終了が開始より前になっています（日付をまたぐ記録は「記録を追加」から）');
     b = Math.min(b, now);
     if (b - a < MIN) return err('1分以上の記録にしてください');
     e = { ...(old || {}), id: id || uid(), subjectId: sub, start: a, end: b };
@@ -1294,7 +1301,7 @@ const ACT = {
       });
       S.carryDone[pKey(lv, ps)] = true; save();
     });
-    $('#snack span').textContent = `${n}件を繰り越しました`;
+    $('#snack span').textContent = n ? `${n}件を繰り越しました` : 'すでに入っていたので、新しく増やしませんでした';
     render();
   },
   carrySkip: el => { S.carryDone[pKey(el.dataset.lv, +el.dataset.ps)] = true; save(); render(); },
@@ -1352,7 +1359,7 @@ const ACT = {
         setSync({ token, gistId: g.id, auto: true, syncedAt: Date.parse(g.updated_at), lastPush: Date.now() });
         syncErrMsg = '';
       }
-      render(); toast('同期をはじめました ☁');
+      render(); if (!$('#snack').classList.contains('show')) toast('同期をはじめました ☁'); // 読み込みの「元に戻す」を消さない
     } catch (e) {
       setSync({});
       err(e && e.status === 401 ? 'トークンが正しくありません' : e && e.status === 403 ? 'このトークンには gist の権限がありません' : '接続できませんでした（通信を確認してください）');

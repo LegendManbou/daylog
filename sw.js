@@ -1,5 +1,5 @@
 // オフラインでも開けるようにする。オンライン時は常に最新を取りに行く（network-first）。
-const CACHE = 'daylog-v9';
+const CACHE = 'daylog-v10';
 const TIMEOUT = 3000; // 電波が弱いときは3秒でキャッシュに切り替える
 const ASSETS = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon.svg', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
@@ -20,8 +20,7 @@ self.addEventListener('fetch', e => {
   e.respondWith(new Promise(resolve => {
     let done = false;
     const fallback = () => cached().then(r => { if (r && !done) { done = true; resolve(r); } });
-    // タイムアウトはページ本体だけ。CSS/JSは古い版と混ざらないようにネットワークを待つ
-    const t = e.request.mode === 'navigate' ? setTimeout(fallback, TIMEOUT) : null;
+    const t = setTimeout(fallback, e.request.mode === 'navigate' ? TIMEOUT : 10000); // CSS/JSは長めに待つ（電波が極端に悪いときだけ保存版）
     net.then(res => { clearTimeout(t); if (!done) { done = true; resolve(res); } })
       .catch(() => { clearTimeout(t); cached().then(r => { if (!done) { done = true; resolve(r || Response.error()); } }); });
   }));
