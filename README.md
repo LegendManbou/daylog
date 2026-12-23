@@ -16,3 +16,5 @@
 - データはスマホのブラウザ内（localStorage）だけに保存。設定画面からバックアップを書き出し・読み込みできる
 
 ビルド不要。静的ファイルのみで GitHub Pages から配信。
+
+開発（Codex・Claude Code 共通）：ルールは [AGENTS.md](AGENTS.md)、今の状態と作業の記録は [docs/STATUS.md](docs/STATUS.md)。
